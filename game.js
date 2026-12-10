@@ -231,7 +231,6 @@
 
   /* ---------------- 初始化 ---------------- */
   async function init() {
-    buildLadder();
     syncSoundUI();
     syncBestUI();
     startBtn.disabled = true;
@@ -534,29 +533,6 @@
   }
 
   /* ---------------- UI ---------------- */
-  function buildLadder() {
-    const list = document.getElementById('ladderList');
-    LEVELS.forEach((level, i) => {
-      const li = document.createElement('li');
-      if (i === LEVELS.length - 1) li.className = 'top';
-
-      const num = document.createElement('span');
-      num.className = 'lv';
-      num.textContent = String(i + 1);
-
-      const img = document.createElement('img');
-      img.src = level.file;
-      img.alt = level.name;
-      img.loading = 'lazy';
-
-      const name = document.createElement('span');
-      name.textContent = level.name + (i === LEVELS.length - 1 ? ' · 终点' : '');
-
-      li.append(num, img, name);
-      list.appendChild(li);
-    });
-  }
-
   function addScore(points) {
     if (points <= 0) return;
     score += points;

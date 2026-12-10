@@ -262,14 +262,14 @@
       constraintIterations: 2,
       enableSleeping: false,
     });
-    engine.gravity.y = 1.15;
+    engine.gravity.y = 1.35;
     world = engine.world;
 
     const wallOpts = {
       isStatic: true,
-      friction: 0.42,
-      frictionStatic: 0.8,
-      restitution: 0.04,
+      friction: 0.12,
+      frictionStatic: 0.2,
+      restitution: 0.06,
       slop: 0.02,
     };
 
@@ -286,16 +286,15 @@
   function createBall(x, y, level, isMerge) {
     const cfg = LEVELS[level - 1];
     const body = Bodies.circle(x, y, cfg.r, {
-      restitution: 0.06,
-      friction: 0.38,
-      frictionStatic: 0.65,
-      frictionAir: 0.008,
+      restitution: 0.14,
+      friction: 0.16,
+      frictionStatic: 0.3,
+      frictionAir: 0.0035,
       density: 0.0011,
-      slop: 0.05,
+      slop: 0.03,
       label: 'ball',
     }, 32);
 
-    Body.setInertia(body, Infinity);
     body.plugin = {
       isBall: true,
       level,
@@ -308,8 +307,8 @@
     balls.add(body);
 
     if (isMerge) {
-      // 合成出的新头像叠加一点点向上弹跳，手感更活泼
-      Body.setVelocity(body, { x: 0, y: -2.2 });
+      // 合成出的新头像轻轻弹一下，手感更活泼
+      Body.setVelocity(body, { x: 0, y: -1.3 });
     }
     return body;
   }
@@ -1008,6 +1007,18 @@
           levels: Array.from(balls).map((b) => b.plugin.level),
           winShown,
         };
+      },
+      bodies() {
+        return Array.from(balls).map((b) => ({
+          level: b.plugin.level,
+          x: +b.position.x.toFixed(1),
+          y: +b.position.y.toFixed(1),
+          vx: +b.velocity.x.toFixed(3),
+          vy: +b.velocity.y.toFixed(3),
+          speed: +b.speed.toFixed(3),
+          angle: +b.angle.toFixed(3),
+          angularVelocity: +b.angularVelocity.toFixed(3),
+        }));
       },
       nine() { celebrateNine(); },
       win() { winGame(null); },

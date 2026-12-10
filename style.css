@@ -48,7 +48,7 @@ body{
   display:flex;
   flex-direction:column;
   align-items:center;
-  padding:14px 0 18px;
+  padding:10px 0 12px;
   margin-block:auto;
 }
 
@@ -59,7 +59,7 @@ body{
   align-items:center;
   justify-content:space-between;
   gap:18px;
-  padding:4px 4px 12px;
+  padding:2px 4px 8px;
 }
 
 .brand h1{
@@ -173,7 +173,7 @@ body{
 
 .field-frame{
   position:relative;
-  padding:9px;
+  padding:8px;
   border-radius:28px;
   background:linear-gradient(155deg,#f6d487 0%,#b07c26 26%,#6d450f 58%,#caa04a 82%,#f2cd7c 100%);
   box-shadow:
@@ -192,8 +192,8 @@ body{
 
 .game-wrap{
   position:relative;
-  width:min(600px, calc(100vw - 48px), calc((100vh - 200px) * 0.7142857));
-  width:min(600px, calc(100vw - 48px), calc((100svh - 200px) * 0.7142857));
+  width:min(700px, calc(100vw - 44px), calc((100vh - 140px) * 0.7142857));
+  width:min(700px, calc(100vw - 44px), calc((100svh - 140px) * 0.7142857));
   aspect-ratio:600 / 840;
   border-radius:19px;
   overflow:hidden;
@@ -447,7 +447,7 @@ body{
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 760px){
-  #app{ width:100%; padding:8px 10px calc(10px + env(safe-area-inset-bottom)); }
+  #app{ width:100%; padding:8px 4px calc(8px + env(safe-area-inset-bottom)); }
   .topbar{
     flex-direction:column;
     align-items:center;
@@ -465,11 +465,11 @@ body{
   .hud-next img{ width:27px; height:27px; }
   .icon-btn{ width:38px; height:38px; border-radius:10px; }
   .game-wrap{
-    width:min(calc(100vw - 38px), calc((100vh - 240px) * 0.7142857));
-    width:min(calc(100vw - 38px), calc((100svh - 240px) * 0.7142857));
+    width:min(calc(100vw - 24px), calc((100vh - 190px) * 0.7142857));
+    width:min(calc(100vw - 24px), calc((100svh - 190px) * 0.7142857));
   }
-  .field-frame{ padding:6px; border-radius:22px; }
-  .field-frame::after{ inset:3px; border-radius:20px; }
+  .field-frame{ padding:4px; border-radius:20px; }
+  .field-frame::after{ inset:2px; border-radius:18px; }
   .game-wrap{ border-radius:16px; }
   .panel{ border-radius:16px; }
   .btn{ padding:11px 26px; font-size:14px; }
@@ -481,6 +481,10 @@ body{
   .win-title{ white-space:normal; }
 }
 
+@media (min-width: 761px){
+  .foot{ display:none; }
+}
+
 @media (max-height: 620px) and (orientation: landscape){
   .brand-sub, .foot{ display:none; }
   #app{ padding-top:6px; }
@@ -489,4 +493,56 @@ body{
     width:min(calc(100vw - 48px), calc((100vh - 130px) * 0.7142857));
     width:min(calc(100vw - 48px), calc((100svh - 130px) * 0.7142857));
   }
+}
+
+/* ---------- 宽屏：左右信息栏，游戏区吃满高度 ---------- */
+@media (min-width: 1024px){
+  #app{
+    display:grid;
+    grid-template-columns:minmax(140px, 1fr) auto minmax(140px, 1fr);
+    grid-template-areas:"brand stage hud";
+    align-items:center;
+    column-gap:clamp(16px, 2vw, 32px);
+    width:min(1440px, 96vw);
+    min-height:100svh;
+    padding:16px 24px;
+    margin-block:0;
+  }
+  .topbar{ display:contents; }
+  .brand{
+    grid-area:brand;
+    justify-self:center;
+    text-align:center;
+  }
+  .brand h1{ font-size:clamp(22px, 2.4vw, 36px); }
+  .brand-sub{ font-size:10px; letter-spacing:.26em; }
+  .hud{
+    grid-area:hud;
+    flex-direction:column;
+    align-items:stretch;
+    justify-content:center;
+    justify-self:center;
+    width:min(220px, 100%);
+    gap:10px;
+  }
+  .hud-card{
+    padding:10px 14px;
+    min-width:0;
+  }
+  .hud-next{
+    flex-direction:row;
+    justify-content:space-between;
+    padding:8px 14px;
+  }
+  .hud-next img{ width:34px; height:34px; }
+  .hud-actions{ justify-content:center; }
+  .stage{
+    grid-area:stage;
+    width:auto;
+  }
+  .game-wrap{
+    width:min(700px, calc(96vw - 424px), calc((100vh - 60px) * 0.7142857));
+    width:min(700px, calc(96vw - 424px), calc((100svh - 60px) * 0.7142857));
+  }
+  .foot{ display:none; }
 }

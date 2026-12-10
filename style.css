@@ -317,16 +317,20 @@ body{
 }
 .win-title{
   margin:0 0 12px;
-  font-size:clamp(23px, 4.6vw, 34px);
+  font-size:clamp(20px, 4.2vw, 31px);
   font-weight:900;
   letter-spacing:.02em;
   line-height:1.35;
   color:#fff6e4;
+  white-space:nowrap;
+}
+.win-panel{
+  width:min(460px, 100%);
 }
 .hl-red-big{
   display:inline-block;
   font-weight:900;
-  font-size:1.62em;
+  font-size:1.6em;
   line-height:1;
   color:#ff2f2f;
   letter-spacing:.06em;
@@ -536,6 +540,10 @@ body{
   .btn{ padding:11px 26px; font-size:14px; }
   .win-actions .btn{ padding:11px 20px; }
   .foot{ margin-top:8px; font-size:10px; letter-spacing:.12em; }
+}
+
+@media (max-width: 380px){
+  .win-title{ white-space:normal; }
 }
 
 @media (max-height: 620px) and (orientation: landscape){

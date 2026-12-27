@@ -3,9 +3,10 @@
 const assert = require('node:assert/strict');
 const Matter = require('../vendor/matter.min.js');
 const { session: openSession, randomFrom, step, original } = require('./game-session.cjs');
-const width = 600, height = 840;
 const tuning = process.argv.includes('--original') ? original : {};
-const baseLateLine = tuning === original ? original.dangerY : 264;
+const width = 600, height = tuning.height ?? 1000;
+const warningLine = tuning.dangerY ?? 180;
+const baseLimitMs = tuning === original ? 1400 : 1200;
 let radii;
 const points = [0, 0, 10, 20, 30, 50, 80, 120, 170, 240, 360];
 const totals = { rounds: 0, attempts: 0, drops: 0, merges: 0, gameOvers: 0, steps: 0, maxPenetration: 0 };
@@ -19,10 +20,22 @@ async function play(mode, seed, queue = '') {
   const pick = randomFrom(seed * 33);
   const hz = [30, 60, 120][seed % 3];
   let next = 0, frame = 0, attempts = 0, drops = 0;
+  let lastReadyAt = 0;
+  // Check at input time and after a queued drop gets its first clear frame.
+  function checkDrop() {
+    const { dropReadyAt } = s.debug.state();
+    if (dropReadyAt === lastReadyAt) return;
+    lastReadyAt = dropReadyAt;
+    if (queue) assert.equal(s.engine.world.bodies.at(-1).plugin.level, Number(queue[drops]));
+    drops++;
+  }
   while (s.now < 90000 && s.debug.state().state === 'playing') {
     if (s.now >= next) {
       if (queue && attempts >= queue.length) {
-        for (let i = 0; i < 180; i++) s.advance();
+        for (let i = 0; i < 180; i++) {
+          s.advance();
+          checkDrop();
+        }
         break;
       }
       let x;
@@ -33,17 +46,14 @@ async function play(mode, seed, queue = '') {
         case 'crowded': x = width / 2 + (pick() - 0.5) * 75; break;
         case 'random': x = pick() * width; break;
       }
-      const count = s.engine.world.bodies.length;
       s.drop(x);
-      if (s.engine.world.bodies.length > count) {
-        if (queue) assert.equal(s.engine.world.bodies.at(-1).plugin.level, Number(queue[drops]));
-        drops++;
-      }
+      checkDrop();
       next = s.now + 321;
       attempts++;
     }
     frame++;
     s.advance(seed % 4 === 0 && frame % 55 === 0 ? 90 : 1000 / hz);
+    checkDrop();
   }
   const end = s.debug.state();
   assert.ok(drops >= 3, `${mode}/${seed}: too few successful drops`);
@@ -88,30 +98,105 @@ async function floorMerges() {
 }
 
 async function inputAndMotion() {
-  const s = await session('blocked input', 1);
-  s.spawn(1, 300, 100);
-  const next = s.get('#nextImg').src;
-  let preview;
-  s.ctx.drawImage = img => { preview ??= { file: img.file, alpha: s.ctx.globalAlpha }; };
+  // The widest droppable ball must fit above the line with room for its rim.
+  // A matching ball parked just below the line should still accept the drop.
+  const edge = await session('last open lane', 16, '511');
+  const largest = Math.max(...radii.slice(0, 6));
+  assert.ok(edge.debug.spawnY >= largest + 3);
+  assert.ok(edge.debug.spawnY + largest <= warningLine - 3);
+  if (tuning !== original) assert.ok(warningLine <= height * 0.2);
+  Matter.Sleeping.set(edge.spawn(5, 300, warningLine + 1 + radii[5]), true);
+  edge.drop(300);
+  assert.equal(edge.debug.state().ballCount, 2);
+  for (let i = 0; i < 30 && !edge.debug.state().mergeCount; i++) edge.advance();
+  assert.deepEqual(edge.debug.state().levels, [6]);
+
+  // Even the largest ball can rescue a lane after the danger timer starts.
+  const rescue = await session('over the line', 2, '513');
+  const target = rescue.spawn(5, 300, warningLine - 55 + radii[5]);
+  Matter.Sleeping.set(target, true);
+  for (let i = 0; i < 100; i++) rescue.advance();
+  assert.ok(rescue.debug.state().dangerMs > 0);
+  rescue.win.fire('keydown', { key: 'Enter' });
+  const shot = rescue.engine.world.bodies.at(-1);
+  assert.equal(shot.position.x, 300);
+  assert.ok(shot.position.y < rescue.debug.spawnY);
+  assert.ok(target.position.y - shot.position.y >= 2 * radii[5]);
+  for (let i = 0; i < 20 && !rescue.debug.state().mergeCount; i++) rescue.advance();
+  assert.deepEqual(rescue.debug.state().levels, [6]);
+  assert.equal(rescue.debug.state().dangerMs, 0);
+
+  // No room for the center on the requested line. Show the actual entry point.
+  const s = await session('top edge', 1, '541');
+  const obstacle = s.spawn(1, 300, s.debug.spawnY);
+  Matter.Sleeping.set(obstacle, true);
+  let pose, preview;
+  s.ctx.translate = (x, y) => { pose = { x, y }; };
+  s.ctx.drawImage = img => { preview = { ...pose, file: img.file }; };
   s.advance(1);
-  assert.equal(preview.alpha, 0.35);
-  const current = preview.file;
-  s.drop(300);
+  assert.ok(preview.file.endsWith('lv05.png'));
+  assert.ok(preview.y >= radii[5], 'the held ball must remain fully visible');
   s.drop(300, 'touch');
+  const placed = s.engine.world.bodies.at(-1);
+  assert.equal(placed.plugin.level, 5);
+  assert.equal(placed.position.x, preview.x);
+  assert.notEqual(preview.x, 300);
+  assert.ok(placed.position.y >= 0);
+  assert.ok(Math.hypot(placed.position.x - 300, placed.position.y - s.debug.spawnY) >= radii[1] + radii[5]);
+  s.drop(300);
   s.win.fire('keydown', { key: 'Enter' });
-  assert.equal(s.debug.state().ballCount, 1);
-  assert.equal(s.debug.state().pendingDrops, 0);
-  assert.equal(s.get('#nextImg').src, next);
-  s.drop(550, 'touch');
-  assert.equal(s.debug.state().ballCount, 2);
-  assert.equal(s.engine.world.bodies.at(-1).plugin.level, Number(current.match(/lv(\d+)/)[1]));
-  s.drop(40);
   assert.equal(s.debug.state().ballCount, 2, 'successful drops start the cooldown');
-  assert.equal(s.debug.state().pendingDrops, 1, 'rejected drops must not break a combo');
+  assert.equal(s.debug.state().pendingDrops, 1);
+  assert.equal(s.debug.state().currentLevel, 4);
+  assert.equal(s.debug.state().nextLevel, 1);
   s.advance(330);
   s.win.fire('keydown', { key: 'ArrowLeft' });
-  s.drop(40);
+  s.drop(550);
   assert.equal(s.debug.state().ballCount, 3);
+
+  // Follow a falling ball in the same lane without waiting for another frame.
+  const moving = await session('falling through the entrance', 11, '512');
+  const previous = moving.spawn(3, 310, moving.debug.spawnY);
+  Matter.Body.setVelocity(previous, { x: 0, y: 6 });
+  moving.drop(310);
+  assert.equal(moving.debug.state().queuedX, null);
+  const follow = moving.engine.world.bodies.at(-1);
+  assert.ok(Math.abs(follow.position.x - 310) < 1e-8);
+  assert.ok(follow.position.y + radii[5] > 0);
+  assert.equal(follow.plugin.level, 5);
+  assert.ok(previous.position.y - follow.position.y >= radii[3] + radii[5]);
+  assert.equal(moving.debug.state().currentLevel, 1);
+
+  // Between these two obstacles the drop can only enter from above the board.
+  const gap = await session('narrow entrance', 17, '524');
+  const centerY = Math.sqrt((radii[5] + radii[6]) ** 2 - 150 ** 2) - 12;
+  for (const x of [150, 450]) Matter.Sleeping.set(gap.spawn(6, x, centerY), true);
+  gap.drop(300);
+  const between = gap.engine.world.bodies.at(-1);
+  assert.equal(between.plugin.level, 5);
+  assert.equal(between.position.x, 300);
+  assert.ok(between.position.y < 0 && between.position.y >= -radii[5] / 2);
+  assert.ok(Math.hypot(150, centerY - between.position.y) >= radii[5] + radii[6]);
+
+  const full = await session('occupied top row', 17, '524');
+  for (const x of [100, 500]) Matter.Sleeping.set(full.spawn(4, x, 55), true);
+  const middle = full.spawn(4, 300, 55);
+  Matter.Sleeping.set(middle, true);
+  full.drop(120);
+  full.drop(300, 'touch');
+  full.advance();
+  assert.equal(full.debug.state().queuedX, 300);
+  assert.equal(full.debug.state().dropReadyAt, 0);
+  assert.equal(full.debug.state().currentLevel, 5);
+  assert.equal(full.debug.state().nextLevel, 2);
+  assert.equal(full.debug.state().ballCount, 3);
+  Matter.Body.setPosition(middle, { x: 300, y: 600 });
+  full.advance();
+  assert.equal(full.debug.state().queuedX, null);
+  assert.equal(full.debug.state().ballCount, 4);
+  assert.equal(full.debug.state().currentLevel, 2);
+  assert.equal(full.debug.state().nextLevel, 4);
+  assert.equal(full.engine.world.bodies.at(-1).position.x, 300);
 
   const merge = await session('moving merge', 7);
   const a = merge.spawn(1, 250, 400);
@@ -127,7 +212,7 @@ async function inputAndMotion() {
   assert.ok(Math.abs(result.velocity.y - (a.velocity.y + b.velocity.y) / 2) < 1e-9);
   assert.ok(Math.abs(result.angularVelocity - (a.angularVelocity + b.angularVelocity) / 2) < 1e-9);
 
-  const anim = await session('interpolation', 1);
+  const anim = await session('interpolation', 1, '21');
   const ball = anim.spawn(1, 300, 400);
   Matter.Body.setAngle(ball, 3.2);
   Matter.Body.setAngularVelocity(ball, 0.1);
@@ -135,7 +220,9 @@ async function inputAndMotion() {
   anim.ctx.translate = (x, value) => { y = value; };
   anim.ctx.rotate = value => { angle = value; };
   const poses = [];
-  anim.ctx.drawImage = () => poses.push({ y, angle });
+  anim.ctx.drawImage = img => {
+    if (img.file.endsWith('lv01.png')) poses.push({ y, angle });
+  };
   anim.advance();
   anim.advance(step / 2);
   const halfway = poses.at(-1);
@@ -257,6 +344,7 @@ async function boxSkill() {
     for (let i = 0; i < 10; i++) merge(8);
     merge(3);
     assert.equal(state().score, 9950);
+    const { dangerY, dangerLimitMs } = state();
     toggle();
     assert.equal(state().boxSkill, 'locked');
     // Trigger both an exact threshold hit and a jump across it.
@@ -273,21 +361,42 @@ async function boxSkill() {
     toggle();
     s.drop(400); // cooldown
     assert.equal(state().boxSkill, 'selected');
-    for (let i = 0; i < 20; i++) s.advance();
-    s.drop(100); // blocked by the previous drop
-    assert.equal(state().boxSkill, 'selected');
+    for (let i = 0; i < 19; i++) s.advance();
+    s.drop(100);
+    assert.equal(state().boxSkill, 'selected', 'cooldown must preserve the skill');
+    s.advance();
 
     // Alternate creation order to exercise both sides of the Matter collision pair.
-    const spawnTarget = () => Matter.Sleeping.set(s.spawn(level, 400, 360), true);
     const targetFirst = level % 2 === 1;
+    const targetY = targetFirst && level <= 5 ? dangerY - 55 + radii[level] : 360;
+    const spawnTarget = () => Matter.Sleeping.set(s.spawn(level, 400, targetY), true);
     if (targetFirst) spawnTarget();
-    s.drop(400);
+    if (level === 3) {
+      // Even a queued wildcard must be cancellable and cost nothing until it enters.
+      const blockers = [150, 450].map(x => s.spawn(7, x, 0));
+      s.drop(400);
+      assert.equal(state().queuedX, 400);
+      assert.equal(state().boxSkill, 'selected');
+      toggle();
+      assert.equal(state().queuedX, null);
+      assert.equal(state().boxSkill, 'ready');
+      toggle();
+      s.drop(400);
+      assert.equal(state().queuedX, 400);
+      for (const ball of blockers) Matter.Body.setPosition(ball, { x: ball.position.x, y: 8000 });
+      s.advance();
+      assert.equal(state().queuedX, null);
+    } else {
+      s.drop(400);
+    }
     const box = s.engine.world.bodies.at(-1);
     assert.equal(box.plugin.level, 0);
     assert.equal(box.circleRadius, s.debug.radii[3]);
     if (!targetFirst) spawnTarget();
     assert.equal(state().boxSkill, 'used');
     assert.deepEqual([state().currentLevel, state().nextLevel], [5, 1]);
+    assert.equal(state().dangerY, dangerY);
+    assert.equal(state().dangerLimitMs, dangerLimitMs);
     let hit;
     Matter.Events.on(s.engine, 'collisionStart', ({ pairs }) => {
       hit ??= pairs.find(p => p.bodyA === box || p.bodyB === box);
@@ -317,8 +426,8 @@ async function dangerResets() {
   // Keep one old ball over the line, away from the merging pairs.
   Matter.Sleeping.set(s.spawn(4, 100, 110), true);
   const tick = () => s.advance(step + 0.001);
-  for (let i = 0; i < 180 && s.debug.state().dangerMs < 1370; i++) tick();
-  assert.ok(s.debug.state().dangerMs >= 1370);
+  for (let i = 0; i < 180 && s.debug.state().dangerMs < baseLimitMs - 30; i++) tick();
+  assert.ok(s.debug.state().dangerMs >= baseLimitMs - 30);
   s.debug.mergePair(1, 420, 680);
   tick();
   assert.equal(s.debug.state().dangerMs, 0, 'the merging step must not consume grace time');
@@ -330,7 +439,8 @@ async function dangerResets() {
   s.advance(5000);
   assert.equal(s.debug.state().dangerMs, 0);
   s.get('#continueBtn').fire('click');
-  for (let i = 0; i < 83; i++) tick();
+  assert.equal(s.debug.state().dangerLimitMs, baseLimitMs);
+  for (let i = 0; i < Math.round(baseLimitMs / step) - 1; i++) tick();
   assert.equal(s.debug.state().combo, 2);
   assert.equal(s.debug.state().state, 'playing');
   tick();
@@ -344,55 +454,134 @@ async function dangerResets() {
 function loseAndRetry(s) {
   // Hold the pile over the line until both the spawn grace and warning expire.
   Matter.Sleeping.set(s.spawn(4, 100, 110), true);
-  for (let i = 0; i < 190 && s.debug.state().state === 'playing'; i++) s.advance();
-  assert.equal(s.debug.state().state, 'over');
+  const { dangerY, dangerLimitMs } = s.debug.state();
+  const fillRect = s.ctx.fillRect;
+  let progressWidth = 0;
+  s.ctx.fillRect = (x, y, w, h) => {
+    if (x === 10 && y === dangerY - 2 && h === 4) progressWidth = w;
+  };
+  for (let i = 0; i < 240 && s.debug.state().state === 'playing'; i++) {
+    s.advance();
+    const { dangerMs } = s.debug.state();
+    if (dangerMs > 0 && dangerMs < dangerLimitMs) {
+      const expected = (width - 20) * dangerMs / dangerLimitMs;
+      assert.ok(Math.abs(progressWidth - expected) < 1e-6, 'warning progress must use the loss timer');
+    }
+  }
+  s.ctx.fillRect = fillRect;
+  const end = s.debug.state();
+  assert.equal(end.state, 'over');
+  assert.ok(end.dangerMs > end.dangerLimitMs && end.dangerMs <= end.dangerLimitMs + step + 0.001);
   s.start('#againBtn');
   assert.equal(s.debug.state().roundPeak, 0);
 }
 
 async function highDropRelief() {
-  // A direct pair above a deep gap is a merge opportunity, not a high stack.
-  const pair = await session('pair above a gap', 106, '111');
-  Matter.Sleeping.set(pair.spawn(1, 90, 410), true);
-  pair.drop(90);
-  assert.equal(pair.debug.state().ballCount, 2);
-  assert.equal(pair.debug.state().highDrops, 0);
+  // Direct matches above a deep gap include a wildcard already on the board.
+  for (const partner of [0, 1]) {
+    const pair = await session('pair above a gap', 106, '111');
+    Matter.Sleeping.set(pair.spawn(partner, 90, 410), true);
+    pair.drop(90);
+    assert.equal(pair.debug.state().ballCount, 2);
+    assert.equal(pair.debug.state().highDrops, 0);
+  }
 
-  const maxLiftLine = tuning === original ? original.dangerY : 186;
-  const midpoint = (baseLateLine + maxLiftLine) / 2;
-  const cases = [[0, baseLateLine], [4, baseLateLine], [7, midpoint], [10, maxLiftLine], [11, maxLiftLine]];
-  for (const [count, target] of cases) {
-    const s = await session('high drops ' + count, 107, '1'.repeat(16));
+  // Both stacking high and aiming for a partner matter. Vary them independently.
+  const cases = [
+    { high: 0, aimed: 18, steps: 0 },
+    { high: 4, aimed: 18, steps: 0 },
+    { high: 7, aimed: 18, steps: 3 },
+    { high: 10, aimed: 12, steps: 0 },
+    { high: 10, aimed: 15, steps: 3 },
+    { high: 10, aimed: 18, steps: 6 },
+    { high: 11, aimed: 19, steps: 6 },
+  ];
+  for (const { high, aimed, steps } of cases) {
+    const pairs = tuning === original ? 0 : aimed;
+    const granted = tuning === original ? 0 : steps;
+    const s = await session('high drops ' + high, 107, '1'.repeat(pairs + high + 2));
     const opening = s.debug.state().dangerY;
-    Matter.Sleeping.set(s.spawn(2, 50, opening + 32 + radii[2]), true);
-    for (let i = 0; i < count; i++) {
-      s.drop(50);
-      // Park each accepted ball away from the lane so only cooldown blocks the retry.
+    assert.equal(opening, warningLine);
+    const parked = s.spawn(2, 50, opening + 32 + radii[2]);
+    Matter.Sleeping.set(parked, true);
+    Matter.Sleeping.set(s.spawn(1, 520, opening + 10 + radii[1]), true);
+    const walls = () => s.engine.world.bodies.filter(b => b.isStatic).map(b => b.bounds);
+    const initialWalls = structuredClone(walls());
+    for (let i = 0; i < pairs + high; i++) {
+      const lane = i < pairs ? 520 : 50;
+      s.drop(lane);
+      // Keep the first-contact targets clear while we exercise actual input and cooldown.
       const ball = s.engine.world.bodies.at(-1);
-      Matter.Body.setPosition(ball, { x: 55 + 80 * (i % 7), y: 790 - 80 * Math.floor(i / 7) });
+      Matter.Body.setPosition(ball, { x: 51 + 82 * (i % 7), y: height - 45 - 82 * Math.floor(i / 7) });
       Matter.Sleeping.set(ball, true);
-      s.drop(50);
-      assert.equal(s.debug.state().ballCount, i + 2);
-      assert.equal(s.debug.state().highDrops, tuning === original ? 0 : Math.min(i + 1, 10));
+      s.drop(lane);
+      const state = s.debug.state();
+      assert.equal(state.ballCount, i + 3);
+      assert.equal(state.aimedPairs, Math.min(i + 1, pairs));
+      const stacked = Math.max(0, i + 1 - pairs);
+      assert.equal(state.highDrops, tuning === original ? 0 : Math.min(stacked, 10));
       for (let tick = 0; tick < 20; tick++) s.advance(step + 0.001);
     }
     assert.equal(s.debug.state().dangerY, opening);
+    assert.equal(s.debug.state().dangerLimitMs, baseLimitMs);
     s.debug.mergePair(8, 330, 395);
     s.advance(step + 0.01);
     assert.equal(s.debug.state().roundPeak, 9);
-    for (let tick = 0; tick < 24; tick++) s.advance();
-    assert.ok(Math.abs(s.debug.state().dangerY - target) < 1e-6, 'line after ' + count + ' high drops');
+    // Read the odds before the new 9 falls into the parked balls and starts a cascade.
+    assert.equal(s.debug.state().dangerY, opening);
+    assert.equal(s.debug.state().dangerLimitMs, baseLimitMs + granted * 30);
+    const relief = granted / 6;
+    // The parked 2 blocks a direct pair. Both the aimed 1 and the preview 1
+    // predict the same level, so its two weights should add up.
+    const prediction = 0.20 * relief;
+    const base = Array(5).fill((1 - prediction) / 5);
+    base[0] += prediction;
+    const odds = s.debug.dropChances();
+    assert.ok(odds.every(p => p > 0));
+    assert.ok(Math.abs(odds.reduce((sum, p) => sum + p, 0) - 1) < 1e-10);
+    const bonus = odds.reduce((sum, p, i) => sum + Math.max(0, p - base[i]), 0);
+    const expected = relief * 0.1;
+    assert.ok(Math.abs(bonus - expected) < 1e-9, 'only the late phase gets the capped match bonus');
+    if (high === 10) {
+      const blocked = s.debug.dropChances();
+      s.get('#game').fire('pointermove', { pointerType: 'mouse', clientX: 520 });
+      const direct = s.debug.dropChances();
+      assert.ok(Math.abs(blocked[0] - direct[0] - prediction / 2) < 1e-10);
+      assert.ok(Math.abs(direct[1] - blocked[1] - prediction / 2) < 1e-10);
+      assert.equal(s.debug.state().nextLevel, 1);
+    }
+    assert.equal(parked.circleRadius, radii[2]);
+    assert.deepEqual(walls(), initialWalls);
+    for (let tick = 0; tick < 30; tick++) {
+      s.advance();
+      assert.equal(s.debug.state().dangerY, opening);
+    }
+    assert.equal(s.debug.state().dangerLimitMs, baseLimitMs + granted * 30);
     loseAndRetry(s);
     assert.equal(s.debug.state().highDrops, 0);
-    assert.equal(s.debug.state().lateLine, baseLateLine);
+    assert.equal(s.debug.state().aimedPairs, 0);
+    assert.equal(s.debug.state().dangerLimitMs, baseLimitMs);
     assert.equal(s.debug.state().dangerY, opening);
   }
 }
 
 async function adaptiveDifficulty() {
-  // A draw of 0.43 normally gives level 3. With a full bonus on level 2
-  // its range expands from [0.2, 0.4) to [0.175, 0.475).
-  const early = await openSession('early losses', 101, '', { tuning, totals, draw: () => 0.43 });
+  // The same input can set up a pair only when the matching ball is exposed.
+  for (const covered of [false, true]) {
+    const aim = await openSession('aimed pair', 100, '12', { tuning, totals, draw: () => 0.49 });
+    Matter.Sleeping.set(aim.spawn(1, 300, height - 3 - radii[1]), true);
+    if (covered) Matter.Sleeping.set(aim.spawn(4, 300, 520), true);
+    const odds = aim.debug.dropChances();
+    assert.ok(Math.abs(odds.reduce((sum, p) => sum + p, 0) - 1) < 1e-10);
+    const repeat = tuning === original ? 0.2 : (covered ? 0.12 : 0.38);
+    assert.equal(odds[1], repeat);
+    aim.drop(300);
+    assert.equal(aim.debug.state().currentLevel, 2, 'keep the announced ball');
+    assert.equal(aim.debug.state().nextLevel, repeat === 0.38 ? 2 : 3);
+  }
+
+  // This draw normally gives level 3. Full help on level 2 shifts it into that range.
+  const early = await openSession('early losses', 101, '', { tuning, totals, draw: () => 0.45 });
   for (let i = 0; i < 3; i++) {
     early.drop(300);
     early.get('#restartBtn').fire('click');
@@ -404,14 +593,15 @@ async function adaptiveDifficulty() {
   assert.ok(early.debug.state().difficulty.early > 0);
   loseAndRetry(early);
   const uniform = [0.2, 0.2, 0.2, 0.2, 0.2];
+  const base = tuning === original ? uniform : [0.22, 0.22, 0.12, 0.22, 0.22];
   const nearLine = early.debug.state().dangerY + 10;
   Matter.Sleeping.set(early.spawn(3, 110, height - 3 - radii[3]), true);
-  assert.deepEqual(early.debug.dropChances(), uniform, 'no bias on a low pile');
+  assert.deepEqual(early.debug.dropChances(), base, 'no bias on a low pile');
   Matter.Sleeping.set(early.spawn(6, 110, nearLine + radii[6]), true);
-  assert.deepEqual(early.debug.dropChances(), uniform, 'a buried target cannot be paired');
+  assert.deepEqual(early.debug.dropChances(), base, 'a buried target cannot be paired');
   Matter.Sleeping.set(early.spawn(2, 510, nearLine + radii[2]), true);
-  assert.ok(Math.abs(early.debug.dropChances()[1] - 0.30) < 1e-10);
-  assert.ok(Math.abs(early.debug.dropChances()[2] - 0.175) < 1e-10);
+  assert.ok(Math.abs(early.debug.dropChances()[1] - (base[1] + 0.10)) < 1e-10);
+  assert.ok(Math.abs(early.debug.dropChances()[2] - (base[2] - 0.025)) < 1e-10);
   assert.equal(early.debug.state().nextLevel, 3);
   early.drop(300);
   assert.equal(early.debug.state().currentLevel, 3);
@@ -419,35 +609,27 @@ async function adaptiveDifficulty() {
 
   const s = await session('stuck on nine', 102);
   assert.equal(s.debug.state().difficulty.early, 0, 'a fresh page forgets earlier losses');
-  const openingLine = s.debug.state().dangerY;
-  const lateLine = baseLateLine;
-  if (tuning === original) assert.equal(openingLine, original.dangerY);
-  else {
-    assert.equal(openingLine, 333);
-    // The same stack should stop triggering a warning as the line rises past it.
-    const top = (openingLine + lateLine) / 2;
-    Matter.Sleeping.set(s.spawn(1, 75, top + radii[1]), true);
-    for (let i = 0; i < 120; i++) s.advance();
-    assert.ok(s.debug.state().dangerActive);
-  }
+  // The same stack should stay over the line after the merge resets the timer.
+  Matter.Sleeping.set(s.spawn(1, 75, warningLine - 12 + radii[1]), true);
+  for (let i = 0; i < 120; i++) s.advance();
+  assert.ok(s.debug.state().dangerMs > 0);
   for (let i = 0; i < 2; i++) {
     const preview = s.get('#nextImg').src;
     const { currentLevel, nextLevel } = s.debug.state();
     s.debug.mergePair(8, 300, 630);
     s.advance(step + 0.01);
     assert.equal(s.debug.state().roundPeak, 9);
-    // The merge itself consumes no warning time. The line then travels for 400 ms.
-    for (let tick = 0; tick < 12; tick++) s.advance();
-    assert.ok(Math.abs(s.debug.state().dangerY - (openingLine + lateLine) / 2) < 1e-6);
-    for (let tick = 0; tick < 12; tick++) s.advance();
-    assert.ok(Math.abs(s.debug.state().dangerY - lateLine) < 1e-6);
-    assert.equal(s.debug.state().dangerActive, false);
     assert.equal(s.debug.state().dangerMs, 0);
+    for (let tick = 0; tick < 30; tick++) s.advance();
+    assert.equal(s.debug.state().dangerY, warningLine);
+    assert.equal(s.debug.state().dangerActive, i === 0);
+    if (i === 0) assert.ok(s.debug.state().dangerMs > 450);
+    else assert.equal(s.debug.state().dangerMs, 0);
     assert.equal(s.debug.state().currentLevel, currentLevel);
     assert.equal(s.debug.state().nextLevel, nextLevel);
     assert.equal(s.get('#nextImg').src, preview);
     loseAndRetry(s);
-    assert.equal(s.debug.state().dangerY, openingLine, 'retry restores the opening line');
+    assert.equal(s.debug.state().dangerY, warningLine);
     if (i === 0) assert.equal(s.debug.state().difficulty.late, 0);
   }
   const { early: beforeNine, late } = s.debug.state().difficulty;
@@ -456,8 +638,12 @@ async function adaptiveDifficulty() {
 
   // A single exposed match near the line. Keep it fixed across the level-nine merge.
   Matter.Sleeping.set(s.spawn(3, 80, nearLine + radii[3]), true);
-  assert.deepEqual(s.debug.dropChances(), uniform);
   const { currentLevel, nextLevel } = s.debug.state();
+  const expected = uniform.map((p, i) => {
+    if (tuning === original) return p;
+    return i + 1 === nextLevel ? 0.12 : 0.22;
+  });
+  assert.deepEqual(s.debug.dropChances(), expected);
   s.debug.mergePair(8, 300, 630);
   s.advance(step + 0.01);
   assert.equal(s.debug.state().currentLevel, currentLevel);
@@ -478,6 +664,7 @@ async function adaptiveDifficulty() {
   assert.equal(s.debug.state().state, 'paused');
   s.get('#continueBtn').fire('click');
   assert.equal(s.debug.state().roundPeak, 10);
+  assert.equal(s.debug.state().dangerY, warningLine);
   assert.deepEqual(s.debug.dropChances(), uniform);
   loseAndRetry(s);
   assert.equal(s.debug.state().difficulty.early, 0, 'a continued win is not a loss');
@@ -486,7 +673,7 @@ async function adaptiveDifficulty() {
 
 async function boundaryVelocities() {
   // Inject beyond the thick wall so this exercises containment independently of Matter's solver.
-  for (const [x, y, vx, vy] of [[-150, 435, -3, 2], [750, 435, -3, 2], [400, 1000, 2, 3], [400, 1000, 2, -3]]) {
+  for (const [x, y, vx, vy] of [[-150, 435, -3, 2], [750, 435, -3, 2], [400, height + 160, 2, 3], [400, height + 160, 2, -3]]) {
     const s = await session('hard boundary', 5);
     const ball = s.spawn(1, x, y);
     Matter.Body.setVelocity(ball, { x: vx, y: vy });
@@ -557,7 +744,7 @@ async function supports() {
 async function densePiles() {
   // These queues still leave a dense pile after the combo clears have settled.
   // Use a separate dense fixture for each geometry, keeping the same thresholds.
-  const seeds = tuning === original ? [17, 98, 111, 180, 183] : [331, 368, 421, 464, 470];
+  const seeds = tuning === original ? [17, 98, 111, 180, 183] : [86, 191, 195, 349, 360];
   for (const seed of seeds) {
     const choose = randomFrom(seed);
     let queue = '';
@@ -587,9 +774,12 @@ async function densePiles() {
 
 async function wakeAfterContactChanges() {
   const s = await session('changing supports', 27);
-  const base = s.spawn(6, 100, 740);
-  const upper = s.spawn(1, 35, 590);
-  const far = s.spawn(2, 545, 790);
+  const floor = height - 3;
+  const base = s.spawn(6, radii[6] + 3, floor - radii[6]);
+  // Both circles touch the left wall. Start one unit above their contact point.
+  const verticalGap = 2 * Math.sqrt(radii[1] * radii[6]);
+  const upper = s.spawn(1, radii[1] + 3, base.position.y - verticalGap - 1);
+  const far = s.spawn(2, width - radii[2] - 4, floor - radii[2]);
   for (let i = 0; i < 420; i++) s.advance();
   assert.ok(upper.isSleeping && far.isSleeping);
   assert.equal(Matter.Query.collides(upper, [base]).length, 1);
@@ -614,7 +804,7 @@ async function wakeAfterContactChanges() {
   s.drop(300);
   for (let i = 0; i < 120; i++) s.advance();
   assert.equal(s.debug.state().ballCount, 1);
-  assert.ok(s.debug.bodies()[0].y > 740, 'fresh round must still collide with the floor');
+  assert.ok(s.debug.bodies()[0].y > height - 100, 'fresh round must still collide with the floor');
 }
 
 (async () => {

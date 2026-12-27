@@ -12,7 +12,8 @@ const boot = compileFunction(source, [
 ]);
 const step = 1000 / 60;
 const original = {
-  width: 600, height: 840, dangerY: 198, extraLift: 0,
+  width: 600, height: 840, spawnY: 100, dangerY: 198,
+  baseLimitMs: 1400, highDropGraceMs: 0, rewardAim: false,
   radii: [0, 32, 42, 54, 67, 81, 97, 115, 135, 157, 181],
 };
 const noop = () => {};
@@ -39,7 +40,7 @@ async function session(label, seed, dropQueue = '', options = {}) {
   // Only the browser surfaces and wall clock are replaced.
   const { tuning, draw, totals } = options;
   const width = tuning?.width ?? 600;
-  const height = tuning?.height ?? 840;
+  const height = tuning?.height ?? 1000;
   const canvas = element();
   const ctx = {};
   for (const name of ['save', 'restore', 'setTransform', 'clearRect', 'fillRect', 'strokeRect',
@@ -57,7 +58,7 @@ async function session(label, seed, dropQueue = '', options = {}) {
     return elements.get(id);
   };
   const win = Object.assign(element(), { location: { search: '?debug=1' } });
-  win.__suikaTuning = tuning;
+  win.__suikaTuning = { ...tuning };
   const math = Object.create(Math);
   math.random = randomFrom(seed);
   let now = 0, frame, engine;
@@ -68,23 +69,17 @@ async function session(label, seed, dropQueue = '', options = {}) {
   await new Promise(setImmediate);
   const debug = win.__suikaDebug;
   assert.ok(debug, 'game initialization');
-  // Replay the captured level queue only while start/drop inputs draw a new level.
-  // A rejected input consumes no random draw and keeps the same ball available.
+  // A throw may enter on a later physics frame. Only consume a recorded level
+  // when the game actually draws, independently of animation randomness.
   let drawn = 0;
-  const random = math.random;
-  function input(action) {
-    math.random = () => {
-      if (drawn < dropQueue.length) return (Number(dropQueue[drawn++]) - 0.5) / 5;
-      return draw ? draw() : random();
-    };
-    try {
-      action();
-    } finally {
-      math.random = random;
-    }
-  }
+  win.__suikaTuning.draw = chances => {
+    if (drawn >= dropQueue.length) return draw ? draw() : math.random();
+    const level = Number(dropQueue[drawn++]);
+    const lower = chances.slice(0, level - 1).reduce((sum, p) => sum + p, 0);
+    return lower + chances[level - 1] / 2;
+  };
   function start(button = '#startBtn') {
-    input(() => get(button).fire('click'));
+    get(button).fire('click');
   }
   start();
 
@@ -117,7 +112,7 @@ async function session(label, seed, dropQueue = '', options = {}) {
     drop(x, pointerType = 'mouse') {
       const event = { clientX: x, pointerType, pointerId: 1 };
       canvas.fire('pointerdown', event);
-      input(() => canvas.fire('pointerup', event));
+      canvas.fire('pointerup', event);
     },
   };
 }

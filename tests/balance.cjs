@@ -1,5 +1,6 @@
 // First games: node tests/balance.cjs 600 71001 original current
 // Five games per visit: node tests/balance.cjs 80 93001 current --series
+// Add --no-skill to ignore the wildcard or --vary-pace to vary the time between throws.
 'use strict';
 const assert = require('node:assert/strict');
 const { availableParallelism } = require('node:os');
@@ -14,6 +15,9 @@ function upper(dangerY, r6, r7, r8, r9) {
 
 const variants = {
   original, current: {},
+  // Same geometry, with one change at a time for comparison.
+  uniform: { rewardAim: false },
+  fixed: { highDropGraceMs: 0 },
   line: { ...original, dangerY: 183 },
   wide: { ...original, width: 624 },
   smaller: { ...original, radii: original.radii.map(r => Math.round(r * 0.96)) },
@@ -29,18 +33,6 @@ const variants = {
   step6: upper(192, 95, 101, 107, 113),
   step5: upper(198, 96, 101, 106, 111),
 };
-// Reproduce the size and line-height sweep relative to the last fixed-line version.
-function staged(percent, start) {
-  const radii = variants.flat.radii.map((r, i) => i === 10 ? r : Math.round(r * percent / 100));
-  return { radii, dangerY: start, lateY: 186, extraLift: 0 };
-}
-variants.previous = staged(93, 333);
-for (const lateY of [235, 245, 252, 255, 258, 264, 265]) {
-  variants['relief' + lateY] = { ...variants.previous, lateY, extraLift: lateY - 186 };
-}
-for (const lateY of [210, 235, 260, 285]) {
-  variants['line' + lateY] = { ...variants.previous, lateY };
-}
 const modes = ['random', 'match', 'plan'];
 
 // Approximate the first contact of a vertical drop from the visible board.
@@ -61,41 +53,76 @@ function contact(balls, x, radius, floor) {
   return { x, y, hit };
 }
 
-function chooseX(s, state, mode, pick, tuning) {
-  const balls = s.engine.world.bodies.filter(b => !b.isStatic);
-  const width = tuning.width ?? 600;
-  const height = tuning.height ?? 840;
+// Check a center-line drop against the visible board for either a normal ball
+// or the wildcard. A wildcard still on the board can receive any normal drop.
+function directTargets(balls, level, radius, width, floor) {
+  const edge = radius + 8;
+  const targets = [];
+  for (const ball of balls) {
+    const other = ball.plugin.level;
+    const compatible = level === 0 ? other >= 1 && other <= 5 : other === level || other === 0;
+    if (!compatible) continue;
+    const x = Math.min(width - edge, Math.max(edge, ball.position.x));
+    const target = contact(balls, x, radius, floor);
+    if (ball.position.y >= 0 && target.hit === ball) targets.push(target);
+  }
+  return targets;
+}
+
+function chooseDrop(s, state, mode, pick, skills) {
+  const width = s.debug.width;
+  const floor = s.debug.height - 3;
   const { currentLevel, nextLevel } = state;
+  const ready = skills && (state.boxSkill === 'ready' || state.boxSkill === 'selected');
+  const aim = pick();
+  if (mode === 'random') {
+    const edge = s.debug.radii[ready ? 0 : currentLevel] + 8;
+    return { x: edge + aim * (width - 2 * edge), box: ready };
+  }
+
+  const balls = s.engine.world.bodies.filter(b => !b.isStatic);
   const radius = s.debug.radii[currentLevel];
   const left = radius + 8;
   const right = width - left;
-  const randomX = left + pick() * (right - left);
-  if (mode === 'random') return randomX;
-  const sample = x => contact(balls, x, radius, height - 3);
-  const options = [];
-  for (const b of balls) {
-    if (b.plugin.level === currentLevel) {
-      const x = Math.min(right, Math.max(left, b.position.x));
-      const target = sample(x);
-      if (target.y >= 100 && target.hit === b) options.push(target);
+  const randomX = left + aim * (right - left);
+  const options = directTargets(balls, currentLevel, radius, width, floor);
+  if (ready && !options.length) {
+    const targets = directTargets(balls, 0, s.debug.radii[0], width, floor);
+    if (mode === 'match' && targets.length) {
+      const target = targets[Math.floor(pick() * targets.length)];
+      return { x: target.x, box: true };
     }
+    // A planner favors possible chains, then the highest upgrade available.
+    let bestBoxX;
+    let bestScore = 0;
+    for (const { x, hit } of targets) {
+      const level = hit.plugin.level;
+      const chain = balls.some(other => other.plugin.level === level + 1 &&
+        Math.hypot(other.position.x - x, other.position.y - hit.position.y) < 2.5 * other.circleRadius);
+      const score = level + (chain ? 5 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestBoxX = x;
+      }
+    }
+    if (bestBoxX !== undefined) return { x: bestBoxX, box: true };
   }
   if (mode === 'match') {
     // Aim at an exposed partner when possible, otherwise drop anywhere.
     const target = options[Math.floor(pick() * options.length)];
-    return target ? target.x : randomX;
+    return { x: target ? target.x : randomX, box: false };
   }
 
   // Also try oblique contacts, low gaps and the walls. Keep a path to the
   // preview's partner and prefer merges next to the next higher level.
   for (let i = 0; i <= 24; i++) {
-    const target = sample(left + (right - left) * i / 24);
-    if (target.y >= 100) options.push(target);
+    const target = contact(balls, left + (right - left) * i / 24, radius, floor);
+    if (target.y >= 1 || target.hit?.plugin.level === currentLevel) options.push(target);
   }
   let best = -Infinity;
   let bestX = randomX;
   for (const { x, y, hit } of options) {
-    const pair = hit?.plugin.level === currentLevel;
+    const pair = hit?.plugin.level === currentLevel || hit?.plugin.level === 0;
     let score = y + (pair ? 1100 : 0);
     if (pair) score += 250 - Math.abs(hit.position.x - x);
     for (const b of balls) {
@@ -115,31 +142,55 @@ function chooseX(s, state, mode, pick, tuning) {
       best = score;
     }
   }
-  return bestX;
+  return { x: bestX, box: false };
 }
 
-function play(s, mode, seed, tuning) {
+function play(s, task, seed) {
+  const { mode, skills, varyPace } = task;
   const pick = randomFrom(Math.imul(seed ^ 0x7a31b849, 0x85ebca6b));
+  const pace = randomFrom(Math.imul(seed ^ 0x2fc914d3, 0x27d4eb2d));
   const deadline = s.now + 300000;
   let state = s.debug.state();
   const { early, late } = state.difficulty;
   let drops = 0;
-  // 40 physics ticks between decisions, up to 5 minutes of simulated time.
+  let boxReady = false;
+  let boxBeforeNine = false;
+  // The optional pace check leaves the queue and aim random streams untouched.
   while (state.state === 'playing' && s.now < deadline) {
-    const x = chooseX(s, state, mode, pick, tuning);
-    const count = s.engine.world.bodies.length;
+    if (state.boxSkill === 'ready') {
+      assert.ok(state.score >= 10000 && !s.get('#boxSkill').hidden);
+      boxReady = true;
+    }
+    const { x, box } = chooseDrop(s, state, mode, pick, skills);
+    if (box !== (state.boxSkill === 'selected')) s.get('#boxSkill').fire('click');
     s.drop(x);
-    if (s.engine.world.bodies.length > count) drops++;
-    for (let i = 0; i < 10; i++) s.advance(4 * step);
-    state = s.debug.state();
+    // 40 physics ticks per decision by default, 32-48 ticks with varying pace.
+    const frames = varyPace ? 8 + Math.floor(pace() * 5) : 10;
+    for (let i = 0; i < frames; i++) s.advance(4 * step);
+    // A blocked input may enter during the subsequent frames. Only a successful
+    // drop starts a cooldown, even when the ball has already merged by now.
+    const after = s.debug.state();
+    if (after.dropReadyAt !== state.dropReadyAt) {
+      drops++;
+      if (box) {
+        assert.equal(after.boxSkill, 'used');
+        assert.equal(after.currentLevel, state.currentLevel);
+        assert.equal(after.nextLevel, state.nextLevel);
+        boxBeforeNine = state.roundPeak < 9;
+      }
+    }
+    state = after;
   }
-  return { peak: state.roundPeak, timeout: state.state === 'playing', drops, early, late };
+  return { peak: state.roundPeak, timeout: state.state === 'playing', drops, early, late,
+    boxReady, boxUsed: state.boxSkill === 'used', boxBeforeNine };
 }
 
 async function run() {
   const args = process.argv.slice(2);
   const series = args.includes('--series') ? 5 : 1;
-  const flags = new Set(['--series', '--paired', '--match', '--plan']);
+  const skills = !args.includes('--no-skill');
+  const varyPace = args.includes('--vary-pace');
+  const flags = new Set(['--series', '--paired', '--match', '--plan', '--no-skill', '--vary-pace']);
   const [roundsArg = '100', seedArg = '1', ...names] = args.filter(arg => !flags.has(arg));
   const rounds = Number(roundsArg);
   const first = Number(seedArg);
@@ -147,14 +198,13 @@ async function run() {
   if (!names.length) names.push(...(series > 1 ? ['current'] : ['original', 'current']));
   const tasks = [];
   for (const name of names) {
-    const stage = /^s(8[7-9]|9\d|100)_(2\d\d|3[0-5]\d)$/.exec(name);
-    const tuning = stage ? staged(Number(stage[1]), Number(stage[2])) : variants[name];
-    assert.ok(stage || Object.hasOwn(variants, name), 'unknown variant ' + name);
+    assert.ok(Object.hasOwn(variants, name), 'unknown variant ' + name);
+    const tuning = variants[name];
     for (const mode of modes) {
       if (args.includes('--match') && mode !== 'match') continue;
       if (args.includes('--plan') && mode !== 'plan') continue;
       if (mode === 'random' && args.includes('--paired')) continue;
-      tasks.push({ name, mode, tuning });
+      tasks.push({ name, mode, tuning, skills, varyPace });
     }
   }
   const threads = Math.min(10, Math.max(1, availableParallelism() - 2), rounds);
@@ -174,11 +224,12 @@ async function run() {
     const nine = sum(r => r.peak >= 9);
     const red = sum(r => r.peak === 10);
     return { name, mode, rounds: samples.length, nine, red, timeout: samples.length - completed,
+      boxReady: sum(r => r.boxReady), boxUsed: sum(r => r.boxUsed), boxBeforeNine: sum(r => r.boxBeforeNine),
       withEarly: sum(r => r.early > 0), withLate: sum(r => r.late > 0 && r.peak >= 9),
       meanPeak: +(sum(r => r.peak) / completed).toFixed(3),
       meanDrops: +(sum(r => r.drops) / completed).toFixed(1) };
   });
-  console.log(JSON.stringify({ first, series, seconds: (Date.now() - start) / 1000, rows }));
+  console.log(JSON.stringify({ first, series, skills, varyPace, seconds: (Date.now() - start) / 1000, rows }));
 }
 
 async function work() {
@@ -197,7 +248,7 @@ async function work() {
         } else {
           page.start(page.debug.state().winShown ? '#winAgainBtn' : '#againBtn');
         }
-        const result = play(page, task.mode, seed, task.tuning);
+        const result = play(page, task, seed);
         results.push(result);
         if (result.timeout) break;
       }

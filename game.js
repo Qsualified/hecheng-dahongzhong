@@ -12,18 +12,19 @@
   const debugMode = new URLSearchParams(window.location.search).has('debug');
   const tuning = (debugMode && window.__suikaTuning) || {};
   const W = tuning.width ?? 600;
-  const H = tuning.height ?? 840;
+  const H = tuning.height ?? 1000;
   const WALL = 80;
   const WALL_INSET = 3; // 给接触求解留出余量，避免静止球反复触发越界修正。
-  const START_LINE = tuning.dangerY ?? 333;
-  const LATE_LINE = tuning.lateY ?? tuning.dangerY ?? 264;
-  const MAX_EXTRA_LIFT = tuning.extraLift ?? 78;
+  const dangerY = tuning.dangerY ?? 180;
+  const DANGER_LIMIT_MS = tuning.baseLimitMs ?? 1200;
+  const GRACE_PER_HIGH_DROP_MS = tuning.highDropGraceMs ?? 30;
   const HIGH_DROP_LIMIT = 10;
-  const DANGER_LIMIT_MS = 1400;
+  const HIGH_DROP_THRESHOLD = 4;
+  const AIMED_PAIR_THRESHOLD = 12;
   const COMBO_MULTIPLIERS = [1, 1.5, 2, 3, 4, 5];
   const FIRST_CLEAR = 4;
   const LAST_CLEAR = 6;
-  const SPAWN_Y = 100;       // 投放高度
+  const SPAWN_Y = tuning.spawnY ?? 90; // 待投球位于顶部投放区中央
   const MAX_LEVEL = 10;
   const DROP_POOL = 5;       // 只会随机投放前 5 级
   const BOX_LEVEL = 0;       // 王纸箱单独占用 0 号，普通球仍从 1 级开始
@@ -34,16 +35,16 @@
   const ROLL_NUDGE = 0.9; // 每个物理步的水平速度增量
 
   const LEVELS = [
-    { file: 'assets/wang-zhixiang.jpg', name: '王纸箱', r: 50, color: '#73fbe2' },
-    { file: 'assets/lv01.png', name: '叔叔',   r: 30,  color: '#79c7e3', score: 0 },
-    { file: 'assets/lv02.png', name: '米雪锦', r: 39,  color: '#7fd6a5', score: 10 },
-    { file: 'assets/lv03.png', name: '丁真',   r: 50,  color: '#ffd166', score: 20 },
-    { file: 'assets/lv04.png', name: '网管',   r: 62,  color: '#f4a261', score: 30 },
-    { file: 'assets/lv05.png', name: '为民',   r: 75,  color: '#e76f51', score: 50 },
-    { file: 'assets/lv06.png', name: 'QS',     r: 90,  color: '#c98bb9', score: 80 },
-    { file: 'assets/lv07.png', name: '伊利',   r: 97,  color: '#9b7bff', score: 120 },
-    { file: 'assets/lv08.png', name: '猴子',   r: 103, color: '#4d9bff', score: 170 },
-    { file: 'assets/lv09.png', name: '亮号',   r: 110, color: '#ffb703', score: 240 },
+    { file: 'assets/wang-zhixiang.jpg', name: '王纸箱', r: 66,  color: '#73fbe2' },
+    { file: 'assets/lv01.png', name: '叔叔',   r: 40,  color: '#79c7e3', score: 0 },
+    { file: 'assets/lv02.png', name: '米雪锦', r: 52,  color: '#7fd6a5', score: 10 },
+    { file: 'assets/lv03.png', name: '丁真',   r: 66,  color: '#ffd166', score: 20 },
+    { file: 'assets/lv04.png', name: '网管',   r: 79,  color: '#f4a261', score: 30 },
+    { file: 'assets/lv05.png', name: '为民',   r: 87,  color: '#e76f51', score: 50 },
+    { file: 'assets/lv06.png', name: 'QS',     r: 111, color: '#c98bb9', score: 80 },
+    { file: 'assets/lv07.png', name: '伊利',   r: 120, color: '#9b7bff', score: 120 },
+    { file: 'assets/lv08.png', name: '猴子',   r: 132, color: '#4d9bff', score: 170 },
+    { file: 'assets/lv09.png', name: '亮号',   r: 150, color: '#ffb703', score: 240 },
     { file: 'assets/lv10.png', name: '红中',   r: 181, color: '#e63946', score: 360 },
   ];
 
@@ -53,6 +54,7 @@
     });
   }
   const uniformDrops = Array(DROP_POOL).fill(1 / DROP_POOL);
+  const rewardAim = tuning.rewardAim ?? true;
 
   const $ = (sel) => document.querySelector(sel);
 
@@ -267,6 +269,7 @@
   let previewX = W / 2;
   let aiming = false;
   let dropReadyAt = 0;
+  let queuedX = null;
 
   const balls = new Set();
   const nudgedPairs = new WeakSet();
@@ -278,7 +281,7 @@
 
   let dangerMs = 0;
   let highDrops = 0;
-  let dangerY = START_LINE;
+  let aimedPairs = 0;
   let dangerActive = false;
   let combo = 0;
   let mergeCount = 0;
@@ -304,15 +307,6 @@
 
   function clampPreview(x, radius = LEVELS[aimedLevel()].r) {
     return clamp(x, radius + 8, W - radius - 8);
-  }
-
-  function dropBlocked(x, radius) {
-    for (const body of balls) {
-      const dx = body.position.x - x;
-      const dy = body.position.y - SPAWN_Y;
-      if (dx * dx + dy * dy < (radius + body.circleRadius) ** 2) return true;
-    }
-    return false;
   }
 
   function finishPreviousRound() {
@@ -345,13 +339,47 @@
         hit = ball;
       }
     }
-    return { y, hit };
+    return { x, y, hit };
+  }
+
+  // 球堆压线时优先抬高入场点。只要球心还在画面内，就保持原来的瞄准线。
+  function dropPath(aimX, level) {
+    const radius = LEVELS[level].r;
+    const x = clampPreview(aimX, radius);
+    const path = firstContact(x, radius);
+    if (path.y >= 1) return path;
+    // 贴顶配对或前一颗正在落下时，只要新球能露出一部分，就从原列跟进。
+    const canMerge = mergeBaseLevel(level, path.hit.plugin.level) !== null;
+    if (path.y + radius > 1 && (canMerge || path.hit.velocity.y > 1)) return path;
+
+    // 优先让球心进入画面。整行挤满时，再试能露出四分之一球身的缝隙。
+    return nearestEntry(path, radius, 1) ?? nearestEntry(path, radius, 1 - radius / 2);
+  }
+
+  function nearestEntry(path, radius, minY) {
+    if (path.y >= minY) return path;
+    // 沿入场高度找左右两侧的切点，跳过相连的遮挡区间。
+    let nearest = null;
+    for (const side of [-1, 1]) {
+      let option = path;
+      while (option.y < minY) {
+        const ball = option.hit;
+        const span = radius + ball.circleRadius;
+        const dy = Math.max(0, ball.position.y - minY);
+        const dx = Math.sqrt(span * span - dy * dy) + 0.01;
+        const nextX = ball.position.x + side * dx;
+        if (nextX !== clampPreview(nextX, radius)) break;
+        option = firstContact(nextX, radius);
+      }
+      if (option.y >= minY && (!nearest || Math.abs(option.x - path.x) < Math.abs(nearest.x - path.x))) {
+        nearest = option;
+      }
+    }
+    return nearest;
   }
 
   function canPairFromAbove(target) {
-    const radius = target.circleRadius;
-    const { y, hit } = firstContact(clampPreview(target.position.x, radius), radius);
-    return y >= SPAWN_Y && hit === target;
+    return dropPath(target.position.x, target.plugin.level)?.hit === target;
   }
 
   // 返回合成前的普通球等级，王纸箱无论从哪一侧碰到目标都按目标升级。
@@ -363,10 +391,8 @@
     return a === b && a < MAX_LEVEL ? a : null;
   }
 
-  // 当前落点不能直接合成，且另有空位能让球至少再落下一个直径。
-  function stacksHigh(x, radius) {
-    const { y, hit } = firstContact(x, radius);
-    if (!hit || y < SPAWN_Y || mergeBaseLevel(hit.plugin.level, aimedLevel()) !== null) return false;
+  // 抽查其他落点，看看同一个球能否再落下至少一个直径。
+  function hasLowerSlot(y, radius) {
     const edge = clampPreview(0, radius);
     for (let i = 0; i <= 8; i++) {
       const otherX = edge + (W - 2 * edge) * i / 8;
@@ -375,15 +401,46 @@
     return false;
   }
 
-  function lateLineY() {
-    // 偶尔叠高不调整。第 5 至第 10 次逐步补足后期空间。
-    const relief = clamp((highDrops - 4) / (HIGH_DROP_LIMIT - 4), 0, 1);
-    return LATE_LINE - MAX_EXTRA_LIFT * relief;
+  // 只看合出第 9 级前的落点。既要有叠高的困难，也要主动配对，
+  // 避免单靠往高处扔球就能拿满 6 档后期辅助。
+  function lateRelief() {
+    const needed = highDrops - HIGH_DROP_THRESHOLD;
+    const earned = aimedPairs - AIMED_PAIR_THRESHOLD;
+    return Math.max(0, Math.min(needed, earned));
   }
 
-  function dropChances() {
-    const help = roundPeak >= 9 ? difficulty.late : difficulty.early;
-    if (!help || winShown) return uniformDrops;
+  function dangerLimitMs() {
+    if (roundPeak < 9) return DANGER_LIMIT_MS;
+    return DANGER_LIMIT_MS + lateRelief() * GRACE_PER_HIGH_DROP_MS;
+  }
+
+  function dropChances(directPair) {
+    if (winShown) return uniformDrops;
+    // 接近危险线时，可配对球的加成取本局和连败辅助中的较大值。
+    const relief = roundPeak >= 9
+      ? lateRelief() / (HIGH_DROP_LIMIT - HIGH_DROP_THRESHOLD)
+      : 0;
+    const help = roundPeak >= 9 ? Math.max(difficulty.late, relief) : difficulty.early;
+    let base = uniformDrops;
+    if (rewardAim && roundPeak < 9) {
+      // 投准同级球时更容易连续出同级，玩家可以为预告球留位。
+      const repeat = directPair ? 0.38 : 0.12;
+      const other = (1 - repeat) / (DROP_POOL - 1);
+      base = uniformDrops.map((_, i) => i + 1 === nextLevel ? repeat : other);
+    } else if (relief > 0) {
+      // 看刚投下的球预计会变成几级，同时为已经给出的预告球留一次配对机会。
+      const partner = directPair ? currentLevel + 1 : currentLevel;
+      const chance = 0.20 * relief;
+      base = Array(DROP_POOL).fill((1 - chance) / DROP_POOL);
+      if (partner <= DROP_POOL) {
+        base[partner - 1] += chance / 2;
+        base[nextLevel - 1] += chance / 2;
+      } else {
+        // 5 级升成的 6 级不能从顶部投出。
+        base[nextLevel - 1] += chance;
+      }
+    }
+    if (!help) return base;
 
     let top = H;
     const matches = new Set();
@@ -392,24 +449,24 @@
       top = Math.min(top, ball.position.y - ball.circleRadius);
       if (ball.plugin.level <= DROP_POOL && canPairFromAbove(ball)) {
         // 露在上方的王纸箱能接住所有候选球，不偏向任何普通等级。
-        if (ball.plugin.level === BOX_LEVEL) return uniformDrops;
+        if (ball.plugin.level === BOX_LEVEL) return base;
         matches.add(ball.plugin.level);
       }
     }
-    if (!matches.size || matches.size === DROP_POOL) return uniformDrops;
+    if (!matches.size || matches.size === DROP_POOL) return base;
 
     // 距危险线不到两颗最大投放球的直径时逐渐增加辅助。可配对等级平分增量。
     const diameter = 2 * LEVELS[DROP_POOL].r;
     const pressure = clamp((dangerY + 2 * diameter - top) / (1.75 * diameter), 0, 1);
     const bonus = 0.10 * help * pressure;
-    if (!bonus) return uniformDrops;
-    return uniformDrops.map((base, index) => matches.has(index + 1)
-      ? base + bonus / matches.size
-      : base - bonus / (DROP_POOL - matches.size));
+    if (!bonus) return base;
+    return base.map((chance, index) => matches.has(index + 1)
+      ? chance + bonus / matches.size
+      : chance - bonus / (DROP_POOL - matches.size));
   }
 
   function randomDropLevel(chances = uniformDrops) {
-    const draw = Math.random();
+    const draw = tuning.draw ? tuning.draw(chances) : Math.random();
     if (chances === uniformDrops) return 1 + Math.floor(draw * DROP_POOL);
     let total = 0;
     for (let i = 0; i < DROP_POOL; i++) {
@@ -732,11 +789,6 @@
   }
 
   function updateDanger(ms) {
-    // 首次合出第 9 级后留出更多空间。绘制、判负和出球共用移动中的危险线。
-    const target = roundPeak < 9 ? START_LINE : lateLineY();
-    if (dangerY > target) {
-      dangerY = Math.max(target, dangerY - (START_LINE - target) * ms / 400);
-    }
     let found = false;
     let aboveLine = false;
     const now = engine.timing.timestamp;
@@ -752,7 +804,7 @@
     if (found) {
       dangerActive = true;
       dangerMs += ms;
-      if (dangerMs > DANGER_LIMIT_MS) gameOver();
+      if (dangerMs > dangerLimitMs()) gameOver();
     } else {
       dangerMs = Math.max(0, dangerMs - ms * 2);
       if (dangerActive && !aboveLine) {
@@ -778,8 +830,8 @@
     combo = 0;
     mergeCount = 0;
     roundPeak = 0;
-    dangerY = START_LINE;
     highDrops = 0;
+    aimedPairs = 0;
     pendingDrops.length = 0;
     syncComboUI();
     bestAtRoundStart = best;
@@ -789,6 +841,7 @@
     updateNextUI();
     previewX = clampPreview(W / 2);
     dropReadyAt = 0;
+    queuedX = null;
     dangerMs = 0;
     dangerActive = false;
     aiming = false;
@@ -826,18 +879,26 @@
 
     const level = aimedLevel();
     const cfg = LEVELS[level];
-    const x = clampPreview(worldX, cfg.r);
-
-    if (dropBlocked(x, cfg.r)) return;
-    if (roundPeak < 9 && highDrops < HIGH_DROP_LIMIT && MAX_EXTRA_LIFT > 0 && stacksHigh(x, cfg.r)) {
-      highDrops++;
+    // 根据竖直路径的第一处碰撞抬高入场点，保留 1 个单位的间隙。
+    const path = dropPath(worldX, level);
+    // 尚未腾出入场空间时保留一次操作，等出现空位再消耗手中球或技能。
+    queuedX = path ? null : worldX;
+    if (!path) return;
+    const { x, y, hit } = path;
+    const startY = Math.min(SPAWN_Y, y - 1);
+    const directPair = hit !== null && mergeBaseLevel(level, hit.plugin.level) !== null;
+    if (roundPeak < 9 && GRACE_PER_HIGH_DROP_MS > 0) {
+      if (directPair) {
+        aimedPairs++;
+      } else if (hit && highDrops < HIGH_DROP_LIMIT && hasLowerSlot(y, cfg.r)) {
+        highDrops++;
+      }
     }
-    // 在创建新球前评估可配对位置，避免刚出手的球挡住目标。
-    const chances = level === BOX_LEVEL ? null : dropChances();
-    const dropped = createBall(x, SPAWN_Y, level);
+    const chances = level === BOX_LEVEL ? null : dropChances(directPair);
+    const dropped = createBall(x, startY, level);
     pendingDrops.push({ body: dropped, stillMs: 0 });
     AudioFX.drop();
-    rings.push({ x, y: SPAWN_Y, r: cfg.r * 0.6, maxR: cfg.r * 1.5, life: 0.8, color: cfg.color });
+    rings.push({ x, y: Math.max(0, startY), r: cfg.r * 0.6, maxR: cfg.r * 1.5, life: 0.8, color: cfg.color });
 
     dropReadyAt = now + 320;
     if (level === BOX_LEVEL) {
@@ -854,6 +915,7 @@
   function gameOver() {
     if (state === 'over') return;
 
+    queuedX = null;
     state = 'over';
     syncBoxUI();
     AudioFX.gameOver();
@@ -881,6 +943,7 @@
 
   function winGame(finalBody) {
     winShown = true;
+    queuedX = null;
     state = 'paused';
     syncBoxUI();
 
@@ -982,6 +1045,7 @@
 
   function toggleBox() {
     if (state !== 'playing' || (boxSkill !== 'ready' && boxSkill !== 'selected')) return;
+    queuedX = null;
     boxSkill = boxSkill === 'ready' ? 'selected' : 'ready';
     previewX = clampPreview(previewX);
     syncBoxUI();
@@ -1208,6 +1272,7 @@
       accumulator = 0;
     }
 
+    if (queuedX !== null && !aiming && state === 'playing') dropAt(queuedX);
     updateEffects(dt);
     render(t);
   }
@@ -1240,11 +1305,14 @@
       );
     }
 
-    if (!dangerActive) drawDangerLine(t);
-    if (state === 'playing') drawAimGuide(t);
+    const aim = !aiming && queuedX !== null ? queuedX : previewX;
+    const path = state === 'playing' ? dropPath(aim, aimedLevel()) : null;
+    const x = path?.x ?? aim;
+    if (!dangerActive) drawDangerLine(t, x);
     drawBalls(t);
-    if (dangerActive) drawDangerLine(t);
+    if (dangerActive) drawDangerLine(t, x);
     drawEffects();
+    if (state === 'playing') drawAimGuide(t, x, path?.y ?? 0);
 
     ctx.restore();
   }
@@ -1296,9 +1364,9 @@
     ctx.fillRect(0, H - 30, W, 30);
   }
 
-  function drawDangerLine(t) {
+  function drawDangerLine(t, aimX) {
     ctx.save();
-    const progress = dangerActive ? Math.min(1, dangerMs / DANGER_LIMIT_MS) : 0;
+    const progress = dangerActive ? Math.min(1, dangerMs / dangerLimitMs()) : 0;
     const lineColor = `rgb(255,${Math.round(190 - 124 * progress)},${Math.round(89 - 22 * progress)})`;
     ctx.setLineDash([10, 10]);
     ctx.lineDashOffset = -((t / 90) % 20);
@@ -1314,10 +1382,8 @@
       ctx.fillStyle = lineColor;
       ctx.fillRect(10, dangerY - 2, (W - 20) * progress, 4);
     }
-    const left = previewX > W / 2;
-    let label = '危险线';
-    if (dangerActive) label = '压线！合成可重置';
-    else if (roundPeak < 9 && START_LINE > LATE_LINE) label = '合成亮好，危险线上移';
+    const left = aimX > W / 2;
+    const label = dangerActive ? '压线！合成可重置' : '危险线';
     const x = left ? 12 : W - 12;
     ctx.fillStyle = dangerActive ? '#ffdbac' : 'rgba(255,228,160,.72)';
     ctx.font = '700 16px "PingFang SC","Microsoft YaHei",sans-serif';
@@ -1332,25 +1398,25 @@
     ctx.restore();
   }
 
-  function drawAimGuide(t) {
+  function drawAimGuide(t, x, y) {
     const level = aimedLevel();
     const cfg = LEVELS[level];
-    const x = clampPreview(previewX, cfg.r);
-
-    ctx.save();
-    ctx.setLineDash([6, 11]);
-    ctx.strokeStyle = 'rgba(255,255,255,.16)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x, SPAWN_Y + cfg.r + 8);
-    ctx.lineTo(x, H - 14);
-    ctx.stroke();
-    ctx.restore();
-
-    ctx.save();
-    if (dropBlocked(x, cfg.r)) ctx.globalAlpha = 0.35;
-    drawBallImage(x, SPAWN_Y, cfg.r, level, t);
-    ctx.restore();
+    // 投放位置可以在画布上方，手中球始终完整显示在最前面。
+    const previewY = clamp(y - 1, cfg.r + 3, SPAWN_Y);
+    const guideStart = previewY + cfg.r + 8;
+    const guideEnd = Math.min(H - 14, y + cfg.r);
+    if (guideStart < guideEnd) {
+      ctx.save();
+      ctx.setLineDash([6, 11]);
+      ctx.strokeStyle = 'rgba(255,255,255,.16)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x, guideStart);
+      ctx.lineTo(x, guideEnd);
+      ctx.stroke();
+      ctx.restore();
+    }
+    drawBallImage(x, previewY, cfg.r, level, t);
   }
 
   function drawBalls(t) {
@@ -1483,8 +1549,13 @@
     if (!debugMode) return;
 
     window.__suikaDebug = {
+      width: W, height: H,
       radii: LEVELS.map(level => level.r),
-      dropChances: () => dropChances().slice(),
+      spawnY: SPAWN_Y,
+      dropChances: () => {
+        const hit = dropPath(previewX, currentLevel)?.hit;
+        return dropChances(hit && mergeBaseLevel(currentLevel, hit.plugin.level) !== null).slice();
+      },
       spawn(level, x = W / 2, y = 420) {
         return createBall(x, y, level).plugin.level;
       },
@@ -1508,7 +1579,10 @@
           roundPeak,
           dangerY,
           highDrops,
-          lateLine: lateLineY(),
+          aimedPairs,
+          queuedX,
+          dropReadyAt,
+          dangerLimitMs: dangerLimitMs(),
           difficulty: { ...difficulty },
           dangerMs,
           dangerActive,

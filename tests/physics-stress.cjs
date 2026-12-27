@@ -97,6 +97,36 @@ async function floorMerges() {
   }
 }
 
+async function steadyDropPreview() {
+  // With the pointer still, a fresh throw must not deflect the next preview.
+  for (const hz of [30, 60, 120]) {
+    for (const queue of ['541', '112']) {
+      const s = await session('steady preview', 7, queue);
+      const frames = [];
+      let pose;
+      s.ctx.translate = (x, y) => { pose = { x, y }; };
+      s.ctx.drawImage = img => frames.push({ ...pose, file: img.file });
+      s.drop(300, 'touch');
+      const readyAt = s.debug.state().dropReadyAt;
+      assert.equal(readyAt, 320);
+      while (s.now < 600) {
+        frames.length = 0;
+        s.advance(1000 / hz);
+        assert.equal(frames[0].x, 300);
+        assert.ok(frames[0].file.endsWith('lv0' + queue[0] + '.png'));
+        if (s.now < readyAt) {
+          assert.equal(frames.length, 1, 'show the falling ball alone during cooldown');
+        } else {
+          assert.equal(frames.length, 2);
+          assert.ok(frames[1].file.endsWith('lv0' + queue[1] + '.png'));
+          assert.equal(frames[1].x, 300, 'next ball jumped sideways');
+          assert.equal(frames[1].y, s.debug.spawnY, 'next ball bobbed with the previous drop');
+        }
+      }
+    }
+  }
+}
+
 async function inputAndMotion() {
   // The widest droppable ball must fit above the line with room for its rim.
   // A matching ball parked just below the line should still accept the drop.
@@ -813,6 +843,7 @@ async function wakeAfterContactChanges() {
   await play('alternating', 38, '2411344125452234341313232413311532351312445543443131434435535155');
   await play('right', 40, '25132515153143544455312422432242411311534215333525543235113');
   await boundaryVelocities();
+  await steadyDropPreview();
   await inputAndMotion();
   await comboClears();
   await rapidDrops();

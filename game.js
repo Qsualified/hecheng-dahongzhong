@@ -1306,13 +1306,15 @@
     }
 
     const aim = !aiming && queuedX !== null ? queuedX : previewX;
-    const path = state === 'playing' ? dropPath(aim, aimedLevel()) : null;
+    // 冷却期间只画刚投出的球，避免下一颗预览把它当成贴顶障碍。
+    const showAim = state === 'playing' && t >= dropReadyAt;
+    const path = showAim ? dropPath(aim, aimedLevel()) : null;
     const x = path?.x ?? aim;
     if (!dangerActive) drawDangerLine(t, x);
     drawBalls(t);
     if (dangerActive) drawDangerLine(t, x);
     drawEffects();
-    if (state === 'playing') drawAimGuide(t, x, path?.y ?? 0);
+    if (showAim) drawAimGuide(t, x, path);
 
     ctx.restore();
   }
@@ -1398,11 +1400,12 @@
     ctx.restore();
   }
 
-  function drawAimGuide(t, x, y) {
+  function drawAimGuide(t, x, path) {
     const level = aimedLevel();
     const cfg = LEVELS[level];
-    // 投放位置可以在画布上方，手中球始终完整显示在最前面。
-    const previewY = clamp(y - 1, cfg.r + 3, SPAWN_Y);
+    const y = path?.y ?? 0;
+    // 上一颗还在下落时固定预览高度，只有球堆挡住入口时才抬高预览。
+    const previewY = path?.hit?.velocity.y > 1 ? SPAWN_Y : clamp(y - 1, cfg.r + 3, SPAWN_Y);
     const guideStart = previewY + cfg.r + 8;
     const guideEnd = Math.min(H - 14, y + cfg.r);
     if (guideStart < guideEnd) {

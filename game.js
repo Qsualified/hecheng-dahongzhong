@@ -72,6 +72,7 @@
   const nextImg = $('#nextImg');
   const boxButton = $('#boxSkill');
   const boxHint = $('#boxHint');
+  const jokerEffect = $('#jokerEffect');
   const soundBtn = $('#soundBtn');
   const startBtn = $('#startBtn');
   const againBtn = $('#againBtn');
@@ -939,6 +940,7 @@
     if (level === BOX_LEVEL) {
       boxSkill = 'used';
       syncBoxUI();
+      jokerEffect.hidden = false;
     } else {
       currentLevel = nextLevel;
       nextLevel = randomDropLevel(chances);
@@ -1062,6 +1064,7 @@
 
   function syncBoxUI() {
     const selected = boxSkill === 'selected';
+    if (state !== 'playing' || boxSkill === 'locked') jokerEffect.hidden = true;
     boxButton.hidden = state !== 'playing' || (boxSkill !== 'ready' && !selected);
     boxButton.setAttribute('aria-pressed', String(selected));
     boxHint.textContent = selected ? '已选 · 点此取消' : '可合 1～5 级';
@@ -1099,6 +1102,10 @@
     boxButton.addEventListener('click', () => {
       toggleBox();
       boxButton.blur?.();
+    });
+    jokerEffect.addEventListener('animationend', event => {
+      // 底色扫入的 ::before 也以容器为事件目标，不能提前收起台词。
+      if (event.target === jokerEffect && !event.pseudoElement) jokerEffect.hidden = true;
     });
 
     soundBtn.addEventListener('click', () => {

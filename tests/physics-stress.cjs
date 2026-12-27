@@ -463,6 +463,7 @@ async function boxSkill() {
     });
     const state = s.debug.state;
     const toggle = () => s.get('#boxSkill').fire('click');
+    const effect = s.get('#jokerEffect');
     let y = 1000;
     function merge(pairLevel) {
       s.debug.mergePair(pairLevel, 300, y);
@@ -493,6 +494,7 @@ async function boxSkill() {
     for (let i = 0; i < 19; i++) s.advance();
     s.drop(100);
     assert.equal(state().boxSkill, 'selected', 'cooldown must preserve the skill');
+    assert.equal(effect.hidden, true, 'selection and cooldown must not play the animation');
     assert.equal(state().queuedX, null, 'never buffer an early wildcard release');
     s.advance();
 
@@ -513,6 +515,7 @@ async function boxSkill() {
       toggle();
       s.drop(400);
       assert.equal(state().queuedX, 400);
+      assert.equal(effect.hidden, true, 'wait for the queued ball to enter');
       for (const ball of blockers) Matter.Body.setPosition(ball, { x: ball.position.x, y: 8000 });
       s.advance();
       assert.equal(state().queuedX, null);
@@ -524,6 +527,14 @@ async function boxSkill() {
     assert.equal(box.circleRadius, s.debug.radii[3]);
     if (!targetFirst) spawnTarget();
     assert.equal(state().boxSkill, 'used');
+    assert.equal(effect.hidden, false, 'play the animation on successful release');
+    effect.fire('animationend', { target: effect, pseudoElement: '::before' });
+    effect.fire('animationend', { target: {} });
+    assert.equal(effect.hidden, false, 'the card and text finish before the whole effect');
+    if (level !== 1) {
+      effect.fire('animationend', { target: effect });
+      assert.equal(effect.hidden, true);
+    }
     assert.deepEqual([state().currentLevel, state().nextLevel], [5, 1]);
     assert.equal(state().dangerY, dangerY);
     assert.equal(state().dangerLimitMs, dangerLimitMs);
@@ -546,7 +557,9 @@ async function boxSkill() {
     assert.equal(state().levels.at(-1), 5, 'the reserved ball must drop next');
     assert.deepEqual([state().currentLevel, state().nextLevel], [1, 3]);
     assert.equal(state().boxSkill, 'used');
+    assert.equal(effect.hidden, level !== 1, 'ordinary drops must not replay the effect');
     s.start('#restartBtn');
+    assert.equal(effect.hidden, true, 'clear any unfinished animation on restart');
     assert.equal(state().boxSkill, 'locked');
   }
 }

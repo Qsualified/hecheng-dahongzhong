@@ -484,6 +484,130 @@ body{
 .btn-ghost:hover{ background:rgba(231,179,75,.14); transform:translateY(-2px); }
 .btn-ghost:active{ transform:translateY(0) scale(.97); }
 
+/* 王纸箱出手。留出上方瞄准区、连击数字和底部九级横幅。 */
+.joker-effect{
+  position:absolute;
+  z-index:10;
+  top:42%;
+  width:100%;
+  height:44cqw;
+  pointer-events:none;
+  isolation:isolate;
+  transform:rotate(-4deg);
+  animation:jokerCue 3s both;
+}
+.joker-effect::before,
+.joker-effect::after{
+  content:"";
+  position:absolute;
+  inset:4cqw -4% 3cqw;
+  z-index:-1;
+}
+.joker-effect::before{
+  background:
+    radial-gradient(ellipse at 18% 60%, #1aa08c 0%, transparent 43%),
+    repeating-linear-gradient(115deg, transparent 0 1cqw, #83ffe60a 1cqw 1.3cqw),
+    linear-gradient(100deg, #061f22eb, #04161df7 60%, #113c39ec);
+  border-block:.55cqw solid #76ffe0;
+  box-shadow:0 0 4cqw #09150dcc, inset 0 0 4cqw #26ffe531;
+  animation:jokerSweep .34s cubic-bezier(.16,.8,.2,1) both;
+}
+.joker-effect::after{
+  inset:2.2cqw -4% 1.2cqw;
+  background:linear-gradient(100deg, #72ffdf, #fff3ab 40%, #ffcb55);
+  clip-path:polygon(0 0, 83% 0, 46% 2%, 0 2%, 0 100%, 32% 98%, 100% 94%, 100% 100%, 0 100%);
+}
+.joker-card{
+  position:absolute;
+  left:6%;
+  top:8%;
+  width:24%;
+  aspect-ratio:2/3;
+  padding:1.5cqw;
+  background:#fff6d5;
+  border-radius:2cqw;
+  box-shadow:0 1.3cqw 2cqw #001b1bc9, 0 0 4cqw #81ffda99;
+  overflow:hidden;
+  animation:jokerDeal .54s cubic-bezier(.16,.78,.25,1) both;
+}
+.joker-card img{
+  display:block;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  border:.36cqw solid #70441c;
+  border-radius:1cqw;
+}
+.joker-card::before, .joker-card::after{
+  content:"J\A♦";
+  position:absolute;
+  top:0;
+  left:0;
+  padding:1cqw .7cqw;
+  background:#fff6d5;
+  border-bottom-right-radius:1cqw;
+  font:bold 3.7cqw/.9 Georgia, serif;
+  color:#c52433;
+  text-align:center;
+  white-space:pre;
+}
+.joker-card::after{ inset:auto 0 0 auto; transform:rotate(180deg); }
+.joker-quote{
+  position:absolute;
+  inset:0 0 0 35%;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  gap:1cqw;
+  white-space:nowrap;
+  font-size:5.1cqw;
+  line-height:1.1;
+  font-weight:900;
+  color:#fff9e6;
+  text-shadow:0 .55cqw 0 #001618, 0 .2cqw 1cqw #001618;
+}
+.joker-quote span{ animation:jokerLine .26s .16s ease-out both; }
+.joker-quote em{
+  margin-inline:1.2cqw;
+  font:italic 900 10cqw/1 Georgia, "Times New Roman", serif;
+  color:#78ffe0;
+}
+.joker-quote span + span{ animation-delay:.36s; }
+.joker-quote strong{
+  font-size:6.4cqw;
+  font-weight:900;
+  transform-origin:left;
+  animation:jokerPunch .4s .55s both;
+}
+.joker-quote b{ color:#ffdb64; font-size:9.3cqw; }
+@keyframes jokerCue{
+  0%,100%{ opacity:0; }
+  6%,86%{ opacity:1; }
+  86%{ transform:rotate(-4deg); }
+  100%{ transform:translateX(-12%) rotate(-4deg); }
+}
+@keyframes jokerSweep{ from{ transform:translateX(100%); } }
+@keyframes jokerDeal{
+  from{ transform:translateX(-170%) perspective(80cqw) rotateY(155deg) rotate(-35deg); }
+  70%{ transform:perspective(80cqw) rotateY(-15deg) rotate(-4deg) scale(1.07); }
+  to{ transform:perspective(80cqw) rotateY(0deg) rotate(-9deg); }
+}
+@keyframes jokerLine{ from{ opacity:0; transform:translateX(12cqw); } }
+@keyframes jokerPunch{
+  from{ opacity:0; transform:scale(.7); }
+  55%{ opacity:1; transform:scale(1.055); }
+  to{ transform:scale(1); }
+}
+@media (prefers-reduced-motion: reduce){
+  .joker-effect{ animation-name:jokerFade; }
+  .joker-effect::before, .joker-card, .joker-quote span, .joker-quote strong{ animation:none; }
+  .joker-card{ transform:rotate(-9deg); }
+}
+@keyframes jokerFade{
+  0%,100%{ opacity:0; }
+  6%,86%{ opacity:1; }
+}
+
 /* ---------- 第 9 级横幅 ---------- */
 .banner9{
   position:absolute;

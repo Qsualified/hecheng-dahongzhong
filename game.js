@@ -26,12 +26,15 @@
   const SPAWN_Y = 100;       // 投放高度
   const MAX_LEVEL = 10;
   const DROP_POOL = 5;       // 只会随机投放前 5 级
+  const BOX_LEVEL = 0;       // 王纸箱单独占用 0 号，普通球仍从 1 级开始
+  const BOX_SCORE = 10000;
   const STEP = 1000 / 60;
   const TAU = Math.PI * 2;
   const BALANCE_SLOPE = Math.tan(6 * Math.PI / 180);
   const ROLL_NUDGE = 0.9; // 每个物理步的水平速度增量
 
   const LEVELS = [
+    { file: 'assets/wang-zhixiang.jpg', name: '王纸箱', r: 50, color: '#73fbe2' },
     { file: 'assets/lv01.png', name: '叔叔',   r: 30,  color: '#79c7e3', score: 0 },
     { file: 'assets/lv02.png', name: '米雪锦', r: 39,  color: '#7fd6a5', score: 10 },
     { file: 'assets/lv03.png', name: '丁真',   r: 50,  color: '#ffd166', score: 20 },
@@ -45,7 +48,9 @@
   ];
 
   if (tuning.radii) {
-    LEVELS.forEach((level, index) => { level.r = tuning.radii[index + 1]; });
+    LEVELS.forEach((level, index) => {
+      level.r = tuning.radii[index === BOX_LEVEL ? 3 : index];
+    });
   }
   const uniformDrops = Array(DROP_POOL).fill(1 / DROP_POOL);
 
@@ -58,6 +63,8 @@
   const clearTargets = [$('#clear1'), $('#clear2'), $('#clear3')];
   const bestEl = $('#best');
   const nextImg = $('#nextImg');
+  const boxButton = $('#boxSkill');
+  const boxHint = $('#boxHint');
   const soundBtn = $('#soundBtn');
   const startBtn = $('#startBtn');
   const againBtn = $('#againBtn');
@@ -256,6 +263,7 @@
 
   let currentLevel = 1;
   let nextLevel = 2;
+  let boxSkill = 'locked';
   let previewX = W / 2;
   let aiming = false;
   let dropReadyAt = 0;
@@ -290,7 +298,11 @@
   /* ---------------- 工具 ---------------- */
   const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 
-  function clampPreview(x, radius = LEVELS[currentLevel - 1].r) {
+  function aimedLevel() {
+    return boxSkill === 'selected' ? BOX_LEVEL : currentLevel;
+  }
+
+  function clampPreview(x, radius = LEVELS[aimedLevel()].r) {
     return clamp(x, radius + 8, W - radius - 8);
   }
 
@@ -342,10 +354,19 @@
     return y >= SPAWN_Y && hit === target;
   }
 
+  // 返回合成前的普通球等级，王纸箱无论从哪一侧碰到目标都按目标升级。
+  function mergeBaseLevel(a, b) {
+    if (a === BOX_LEVEL || b === BOX_LEVEL) {
+      const target = a === BOX_LEVEL ? b : a;
+      return target >= 1 && target <= DROP_POOL ? target : null;
+    }
+    return a === b && a < MAX_LEVEL ? a : null;
+  }
+
   // 当前落点不能直接合成，且另有空位能让球至少再落下一个直径。
   function stacksHigh(x, radius) {
     const { y, hit } = firstContact(x, radius);
-    if (!hit || hit.plugin.level === currentLevel || y < SPAWN_Y) return false;
+    if (!hit || y < SPAWN_Y || mergeBaseLevel(hit.plugin.level, aimedLevel()) !== null) return false;
     const edge = clampPreview(0, radius);
     for (let i = 0; i <= 8; i++) {
       const otherX = edge + (W - 2 * edge) * i / 8;
@@ -370,13 +391,15 @@
       if (ball.speed > 1 || ball.plugin.merging) continue;
       top = Math.min(top, ball.position.y - ball.circleRadius);
       if (ball.plugin.level <= DROP_POOL && canPairFromAbove(ball)) {
+        // 露在上方的王纸箱能接住所有候选球，不偏向任何普通等级。
+        if (ball.plugin.level === BOX_LEVEL) return uniformDrops;
         matches.add(ball.plugin.level);
       }
     }
     if (!matches.size || matches.size === DROP_POOL) return uniformDrops;
 
     // 距危险线不到两颗最大投放球的直径时逐渐增加辅助。可配对等级平分增量。
-    const diameter = 2 * LEVELS[DROP_POOL - 1].r;
+    const diameter = 2 * LEVELS[DROP_POOL].r;
     const pressure = clamp((dangerY + 2 * diameter - top) / (1.75 * diameter), 0, 1);
     const bonus = 0.10 * help * pressure;
     if (!bonus) return uniformDrops;
@@ -476,7 +499,7 @@
 
   /* ---------------- 物理与合成 ---------------- */
   function createBall(x, y, level, angle = 0) {
-    const cfg = LEVELS[level - 1];
+    const cfg = LEVELS[level];
     const body = Bodies.circle(x, y, cfg.r, {
       restitution: 0.14,
       friction: 0.16,
@@ -509,13 +532,13 @@
       const a = pair.bodyA;
       const b = pair.bodyB;
       if (!a.plugin || !a.plugin.isBall || !b.plugin || !b.plugin.isBall) continue;
-      if (a.plugin.level !== b.plugin.level) continue;
-      if (a.plugin.level >= MAX_LEVEL) continue;
       if (a.plugin.merging || b.plugin.merging) continue;
+      const level = mergeBaseLevel(a.plugin.level, b.plugin.level);
+      if (level === null) continue;
 
       a.plugin.merging = true;
       b.plugin.merging = true;
-      pendingMerges.push({ a, b });
+      pendingMerges.push({ a, b, level });
     }
   }
 
@@ -621,7 +644,7 @@
   }
 
   function clearLevel(level) {
-    const cfg = LEVELS[level - 1];
+    const cfg = LEVELS[level];
     for (const body of balls) {
       if (body.plugin.level !== level) continue;
       const { x, y } = body.position;
@@ -641,10 +664,9 @@
     let winBody = null;
     let reachedNine = false;
 
-    for (const { a, b } of list) {
+    for (const { a, b, level } of list) {
       if (!balls.has(a) || !balls.has(b)) continue;
 
-      const level = a.plugin.level;
       const x = (a.position.x + b.position.x) / 2;
       const y = (a.position.y + b.position.y) / 2;
 
@@ -653,7 +675,7 @@
 
       const newLevel = level + 1;
       roundPeak = Math.max(roundPeak, newLevel);
-      const cfg = LEVELS[newLevel - 1];
+      const cfg = LEVELS[newLevel];
       const body = createBall(
         clamp(x, cfg.r + WALL_INSET, W - cfg.r - WALL_INSET),
         Math.min(y, H - cfg.r - WALL_INSET),
@@ -675,7 +697,7 @@
       burst(x, y, cfg.color, 10 + newLevel * 2);
       rings.push({
         x, y,
-        r: LEVELS[level - 1].r * 0.85,
+        r: LEVELS[level].r * 0.85,
         maxR: cfg.r * 2,
         life: 1,
         color: cfg.color,
@@ -752,6 +774,7 @@
     clearEffects();
 
     score = 0;
+    boxSkill = 'locked';
     combo = 0;
     mergeCount = 0;
     roundPeak = 0;
@@ -777,6 +800,7 @@
     hideAllOverlays();
 
     state = 'playing';
+    syncBoxUI();
     accumulator = 0;
     AudioFX.click();
   }
@@ -800,7 +824,8 @@
     const now = performance.now();
     if (now < dropReadyAt) return;
 
-    const cfg = LEVELS[currentLevel - 1];
+    const level = aimedLevel();
+    const cfg = LEVELS[level];
     const x = clampPreview(worldX, cfg.r);
 
     if (dropBlocked(x, cfg.r)) return;
@@ -808,15 +833,20 @@
       highDrops++;
     }
     // 在创建新球前评估可配对位置，避免刚出手的球挡住目标。
-    const chances = dropChances();
-    const dropped = createBall(x, SPAWN_Y, currentLevel);
+    const chances = level === BOX_LEVEL ? null : dropChances();
+    const dropped = createBall(x, SPAWN_Y, level);
     pendingDrops.push({ body: dropped, stillMs: 0 });
     AudioFX.drop();
     rings.push({ x, y: SPAWN_Y, r: cfg.r * 0.6, maxR: cfg.r * 1.5, life: 0.8, color: cfg.color });
 
     dropReadyAt = now + 320;
-    currentLevel = nextLevel;
-    nextLevel = randomDropLevel(chances);
+    if (level === BOX_LEVEL) {
+      boxSkill = 'used';
+      syncBoxUI();
+    } else {
+      currentLevel = nextLevel;
+      nextLevel = randomDropLevel(chances);
+    }
     updateNextUI();
     previewX = clampPreview(previewX);
   }
@@ -825,6 +855,7 @@
     if (state === 'over') return;
 
     state = 'over';
+    syncBoxUI();
     AudioFX.gameOver();
     shake = 12;
     clearTimeout(bannerTimer);
@@ -851,6 +882,7 @@
   function winGame(finalBody) {
     winShown = true;
     state = 'paused';
+    syncBoxUI();
 
     clearTimeout(bannerTimer);
     banner9.classList.remove('show');
@@ -882,6 +914,7 @@
     if (state === 'paused') {
       rememberBallPoses();
       state = 'playing';
+      syncBoxUI();
       accumulator = 0;
     }
   }
@@ -906,6 +939,10 @@
   function addScore(points) {
     if (points <= 0) return;
     score += points;
+    if (boxSkill === 'locked' && score >= BOX_SCORE) {
+      boxSkill = 'ready';
+      syncBoxUI();
+    }
     syncScoreUI(true);
   }
 
@@ -930,10 +967,26 @@
   }
 
   function updateNextUI() {
-    const cfg = LEVELS[nextLevel - 1];
+    const cfg = LEVELS[boxSkill === 'selected' ? currentLevel : nextLevel];
     nextImg.src = cfg.file;
     nextImg.alt = '下一个：' + cfg.name;
     nextImg.title = '下一个：' + cfg.name;
+  }
+
+  function syncBoxUI() {
+    const selected = boxSkill === 'selected';
+    boxButton.hidden = state !== 'playing' || (boxSkill !== 'ready' && !selected);
+    boxButton.setAttribute('aria-pressed', String(selected));
+    boxHint.textContent = selected ? '已选 · 点此取消' : '可合 1～5 级';
+  }
+
+  function toggleBox() {
+    if (state !== 'playing' || (boxSkill !== 'ready' && boxSkill !== 'selected')) return;
+    boxSkill = boxSkill === 'ready' ? 'selected' : 'ready';
+    previewX = clampPreview(previewX);
+    syncBoxUI();
+    updateNextUI();
+    AudioFX.click();
   }
 
   function syncSoundUI() {
@@ -950,6 +1003,10 @@
     againBtn.addEventListener('click', startRound);
     winAgainBtn.addEventListener('click', startRound);
     continueBtn.addEventListener('click', continueAfterWin);
+    boxButton.addEventListener('click', () => {
+      toggleBox();
+      boxButton.blur?.();
+    });
 
     soundBtn.addEventListener('click', () => {
       AudioFX.unlock();
@@ -1001,11 +1058,14 @@
   function bindKeyboard() {
     window.addEventListener('keydown', (event) => {
       if (state !== 'playing') return;
-      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      if (event.key === 'w' || event.key === 'W') {
+        if (!event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey) toggleBox();
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         const dir = event.key === 'ArrowLeft' ? -22 : 22;
         previewX = clampPreview(previewX + dir);
         event.preventDefault();
       } else if (event.key === ' ' || event.key === 'Enter') {
+        if (event.target === boxButton) return;
         dropAt(previewX);
         event.preventDefault();
       }
@@ -1273,7 +1333,8 @@
   }
 
   function drawAimGuide(t) {
-    const cfg = LEVELS[currentLevel - 1];
+    const level = aimedLevel();
+    const cfg = LEVELS[level];
     const x = clampPreview(previewX, cfg.r);
 
     ctx.save();
@@ -1288,7 +1349,7 @@
 
     ctx.save();
     if (dropBlocked(x, cfg.r)) ctx.globalAlpha = 0.35;
-    drawBallImage(x, SPAWN_Y, cfg.r, currentLevel, t);
+    drawBallImage(x, SPAWN_Y, cfg.r, level, t);
     ctx.restore();
   }
 
@@ -1305,15 +1366,18 @@
   }
 
   function drawBallImage(x, y, r, level, t, angle = 0) {
-    const cfg = LEVELS[level - 1];
-    const img = images[level - 1];
+    const cfg = LEVELS[level];
+    const img = images[level];
 
     ctx.save();
     ctx.translate(x, y);
     if (angle) ctx.rotate(angle);
 
     // 9、10 级的金色/红色光晕
-    if (level >= 9) {
+    if (level === BOX_LEVEL) {
+      ctx.shadowColor = cfg.color;
+      ctx.shadowBlur = 15 + Math.sin(t / 180) * 4;
+    } else if (level >= 9) {
       ctx.shadowColor = level === MAX_LEVEL ? 'rgba(255,70,60,.8)' : 'rgba(255,196,70,.8)';
       ctx.shadowBlur = 22 + Math.sin(t / 260 + level) * 8;
     }
@@ -1332,7 +1396,12 @@
     ctx.arc(0, 0, r - 3, 0, TAU);
     ctx.clip();
 
-    if (img) {
+    if (img && level === BOX_LEVEL) {
+      // 保留原照片，用正方形取景框对准脸部，避免竖图被压扁。
+      const side = img.naturalWidth * 0.7;
+      ctx.drawImage(img, img.naturalWidth * 0.1, img.naturalHeight * 0.14,
+        side, side, -r, -r, r * 2, r * 2);
+    } else if (img) {
       ctx.drawImage(img, -r, -r, r * 2, r * 2);
     } else {
       ctx.fillStyle = cfg.color;
@@ -1414,13 +1483,13 @@
     if (!debugMode) return;
 
     window.__suikaDebug = {
-      radii: [0, ...LEVELS.map(level => level.r)],
+      radii: LEVELS.map(level => level.r),
       dropChances: () => dropChances().slice(),
       spawn(level, x = W / 2, y = 420) {
         return createBall(x, y, level).plugin.level;
       },
       mergePair(level, x = W / 2, y = 420) {
-        const r = LEVELS[level - 1].r;
+        const r = LEVELS[level].r;
         const gap = r - 10;
         createBall(x - gap, y, level);
         createBall(x + gap, y, level);
@@ -1433,6 +1502,7 @@
           combo,
           mergeCount,
           pendingDrops: pendingDrops.length,
+          boxSkill,
           currentLevel,
           nextLevel,
           roundPeak,

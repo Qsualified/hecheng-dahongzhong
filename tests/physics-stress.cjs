@@ -239,6 +239,79 @@ async function rapidDrops() {
   }
 }
 
+async function boxSkill() {
+  for (let level = 1; level <= 10; level++) {
+    // Space out real merges vertically so their results never hit the test pair.
+    const s = await openSession('box vs ' + level, 4, '4513', {
+      tuning: { ...tuning, height: 8500 }, totals,
+    });
+    const state = s.debug.state;
+    const toggle = () => s.get('#boxSkill').fire('click');
+    let y = 1000;
+    function merge(pairLevel) {
+      s.debug.mergePair(pairLevel, 300, y);
+      s.advance(step + 0.01);
+      y += 500;
+    }
+    merge(5);
+    for (let i = 0; i < 10; i++) merge(8);
+    merge(3);
+    assert.equal(state().score, 9950);
+    toggle();
+    assert.equal(state().boxSkill, 'locked');
+    // Trigger both an exact threshold hit and a jump across it.
+    merge(level === 1 ? 1 : 2);
+    const unlockedScore = state().score;
+    assert.equal(unlockedScore, level === 1 ? 10000 : 10050);
+    assert.equal(state().boxSkill, 'ready');
+    toggle();
+    assert.equal(state().boxSkill, 'selected');
+    toggle();
+    assert.equal(state().boxSkill, 'ready');
+
+    s.drop(100);
+    toggle();
+    s.drop(400); // cooldown
+    assert.equal(state().boxSkill, 'selected');
+    for (let i = 0; i < 20; i++) s.advance();
+    s.drop(100); // blocked by the previous drop
+    assert.equal(state().boxSkill, 'selected');
+
+    // Alternate creation order to exercise both sides of the Matter collision pair.
+    const spawnTarget = () => Matter.Sleeping.set(s.spawn(level, 400, 360), true);
+    const targetFirst = level % 2 === 1;
+    if (targetFirst) spawnTarget();
+    s.drop(400);
+    const box = s.engine.world.bodies.at(-1);
+    assert.equal(box.plugin.level, 0);
+    assert.equal(box.circleRadius, s.debug.radii[3]);
+    if (!targetFirst) spawnTarget();
+    assert.equal(state().boxSkill, 'used');
+    assert.deepEqual([state().currentLevel, state().nextLevel], [5, 1]);
+    let hit;
+    Matter.Events.on(s.engine, 'collisionStart', ({ pairs }) => {
+      hit ??= pairs.find(p => p.bodyA === box || p.bodyB === box);
+    });
+    for (let i = 0; i < 40; i++) s.advance();
+    assert.ok(hit && (targetFirst ? hit.bodyB : hit.bodyA) === box, 'missing expected box contact');
+    if (level <= 5) {
+      assert.equal(state().levels.at(-1), level + 1);
+      assert.equal(state().combo, 14);
+      assert.equal(state().score, unlockedScore + points[level + 1] * 5);
+    } else {
+      assert.ok(state().levels.includes(0));
+      assert.equal(state().score, unlockedScore);
+    }
+    toggle();
+    s.drop(100);
+    assert.equal(state().levels.at(-1), 5, 'the reserved ball must drop next');
+    assert.deepEqual([state().currentLevel, state().nextLevel], [1, 3]);
+    assert.equal(state().boxSkill, 'used');
+    s.start('#restartBtn');
+    assert.equal(state().boxSkill, 'locked');
+  }
+}
+
 async function dangerResets() {
   const s = await session('last-second merges', 15);
   // Keep one old ball over the line, away from the merging pairs.
@@ -553,6 +626,7 @@ async function wakeAfterContactChanges() {
   await inputAndMotion();
   await comboClears();
   await rapidDrops();
+  await boxSkill();
   await dangerResets();
   await highDropRelief();
   await adaptiveDifficulty();

@@ -9,11 +9,20 @@
   const { Engine, Bodies, Composite, Events, Body, Sleeping } = Matter;
 
   /* ---------------- 基础配置 ---------------- */
-  const W = 600;
-  const H = 840;
+  const debugMode = new URLSearchParams(window.location.search).has('debug');
+  const tuning = (debugMode && window.__suikaTuning) || {};
+  const W = tuning.width ?? 600;
+  const H = tuning.height ?? 840;
   const WALL = 80;
   const WALL_INSET = 3; // 给接触求解留出余量，避免静止球反复触发越界修正。
-  const DANGER_Y = 198;      // 危险线
+  const START_LINE = tuning.dangerY ?? 333;
+  const LATE_LINE = tuning.lateY ?? tuning.dangerY ?? 264;
+  const MAX_EXTRA_LIFT = tuning.extraLift ?? 78;
+  const HIGH_DROP_LIMIT = 10;
+  const DANGER_LIMIT_MS = 1400;
+  const COMBO_MULTIPLIERS = [1, 1.5, 2, 3, 4, 5];
+  const FIRST_CLEAR = 4;
+  const LAST_CLEAR = 6;
   const SPAWN_Y = 100;       // 投放高度
   const MAX_LEVEL = 10;
   const DROP_POOL = 5;       // 只会随机投放前 5 级
@@ -23,23 +32,30 @@
   const ROLL_NUDGE = 0.9; // 每个物理步的水平速度增量
 
   const LEVELS = [
-    { file: 'assets/lv01.png', name: '叔叔',   r: 32,  color: '#79c7e3', score: 0 },
-    { file: 'assets/lv02.png', name: '米雪锦', r: 42,  color: '#7fd6a5', score: 10 },
-    { file: 'assets/lv03.png', name: '丁真',   r: 54,  color: '#ffd166', score: 20 },
-    { file: 'assets/lv04.png', name: '网管',   r: 67,  color: '#f4a261', score: 30 },
-    { file: 'assets/lv05.png', name: '为民',   r: 81,  color: '#e76f51', score: 50 },
-    { file: 'assets/lv06.png', name: 'QS',     r: 97,  color: '#c98bb9', score: 80 },
-    { file: 'assets/lv07.png', name: '伊利',   r: 115, color: '#9b7bff', score: 120 },
-    { file: 'assets/lv08.png', name: '猴子',   r: 135, color: '#4d9bff', score: 170 },
-    { file: 'assets/lv09.png', name: '亮号',   r: 157, color: '#ffb703', score: 240 },
+    { file: 'assets/lv01.png', name: '叔叔',   r: 30,  color: '#79c7e3', score: 0 },
+    { file: 'assets/lv02.png', name: '米雪锦', r: 39,  color: '#7fd6a5', score: 10 },
+    { file: 'assets/lv03.png', name: '丁真',   r: 50,  color: '#ffd166', score: 20 },
+    { file: 'assets/lv04.png', name: '网管',   r: 62,  color: '#f4a261', score: 30 },
+    { file: 'assets/lv05.png', name: '为民',   r: 75,  color: '#e76f51', score: 50 },
+    { file: 'assets/lv06.png', name: 'QS',     r: 90,  color: '#c98bb9', score: 80 },
+    { file: 'assets/lv07.png', name: '伊利',   r: 97,  color: '#9b7bff', score: 120 },
+    { file: 'assets/lv08.png', name: '猴子',   r: 103, color: '#4d9bff', score: 170 },
+    { file: 'assets/lv09.png', name: '亮号',   r: 110, color: '#ffb703', score: 240 },
     { file: 'assets/lv10.png', name: '红中',   r: 181, color: '#e63946', score: 360 },
   ];
+
+  if (tuning.radii) {
+    LEVELS.forEach((level, index) => { level.r = tuning.radii[index + 1]; });
+  }
+  const uniformDrops = Array(DROP_POOL).fill(1 / DROP_POOL);
 
   const $ = (sel) => document.querySelector(sel);
 
   const canvas = $('#game');
   const ctx = canvas.getContext('2d');
   const scoreEl = $('#score');
+  const comboEl = $('#combo');
+  const clearTargets = [$('#clear1'), $('#clear2'), $('#clear3')];
   const bestEl = $('#best');
   const nextImg = $('#nextImg');
   const soundBtn = $('#soundBtn');
@@ -72,6 +88,9 @@
     let audioCtx = null;
     let master = null;
     let noiseBuf = null;
+    let lastMergeAt = -1;
+    let fanfareUntil = 0;
+    const comboNotes = [587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51];
     let muted = store.get('dhz_muted', '0') === '1';
 
     function unlock() {
@@ -97,13 +116,14 @@
 
     function tone(freq, dur, opts = {}) {
       if (!audioCtx || muted) return;
-      const { type = 'sine', gain = 0.18, when = 0, slideTo = 0, attack = 0.008 } = opts;
+      const { type = 'sine', gain = 0.18, when = 0, slideTo = 0, attack = 0.008, peak = 0 } = opts;
       try {
         const t0 = audioCtx.currentTime + when;
         const osc = audioCtx.createOscillator();
         const g = audioCtx.createGain();
         osc.type = type;
         osc.frequency.setValueAtTime(freq, t0);
+        if (peak) osc.frequency.exponentialRampToValueAtTime(peak, t0 + dur * 0.55);
         if (slideTo) {
           osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
         }
@@ -134,6 +154,33 @@
       } catch (e) { /* 忽略 */ }
     }
 
+    function comboAccent(combo) {
+      const note = comboNotes[Math.min(combo - 2, comboNotes.length - 1)];
+      tone(note, 0.22, { gain: 0.11, when: 0.035 });
+      if (combo === 4) {
+        // 爆破：低音下坠，叠一声短促的气浪。
+        tone(175, 0.26, { type: 'triangle', gain: 0.19, slideTo: 42 });
+        noise(0.21, 0.16, 1600);
+      } else if (combo === 5) {
+        // 烟花：先升空，再分两次炸开。
+        tone(640, 0.19, { gain: 0.075, slideTo: 1750, attack: 0.06 });
+        noise(0.15, 0.12, 4200, 0.16);
+        noise(0.12, 0.09, 5600, 0.24);
+        tone(1760, 0.19, { gain: 0.055, when: 0.2 });
+      } else if (combo === 6) {
+        // 欢呼：几道错开的滑音先上扬再回落。
+        [310, 392, 466, 523].forEach((freq, i) => {
+          tone(freq, 0.5, {
+            type: 'triangle', gain: 0.055, when: i * 0.035, attack: 0.16,
+            peak: freq * 1.9, slideTo: freq * 1.24,
+          });
+        });
+        noise(0.28, 0.06, 2500, 0.12);
+      } else if (combo >= 7) {
+        tone(note * 1.5, 0.14, { gain: 0.045, when: 0.085 });
+      }
+    }
+
     return {
       unlock,
       isMuted: () => muted,
@@ -150,7 +197,15 @@
         noise(0.13, 0.1, 650);
         tone(190, 0.11, { type: 'sine', gain: 0.1, slideTo: 110 });
       },
-      merge(level) {
+      merge(level, combo = 1) {
+        if (!audioCtx || muted) return;
+        const now = audioCtx.currentTime;
+        const rapid = now - lastMergeAt < 0.06;
+        lastMergeAt = now;
+        // 密集合成保留升调和关键档奖励，避免重复叠加基础音。
+        if (now < fanfareUntil) return;
+        if (level < 9 && combo >= 2 && (!rapid || combo <= 6)) comboAccent(combo);
+        if (rapid) return;
         const base = 280 + level * 42;
         tone(base, 0.16, { type: 'triangle', gain: 0.2, slideTo: base * 1.35 });
         tone(base * 2, 0.12, { type: 'sine', gain: 0.09, when: 0.02, slideTo: base * 2.2 });
@@ -158,13 +213,22 @@
           tone(base * 2.6, 0.2, { type: 'sine', gain: 0.07, when: 0.04 });
         }
       },
+      rescue() {
+        if (!audioCtx || muted || audioCtx.currentTime < fanfareUntil) return;
+        tone(392, 0.12, { gain: 0.09, slideTo: 523.25 });
+        tone(783.99, 0.2, { gain: 0.08, when: 0.075 });
+      },
       win9() {
+        if (!audioCtx || muted || audioCtx.currentTime < fanfareUntil) return;
+        fanfareUntil = audioCtx.currentTime + 0.9;
         const seq = [523.25, 659.25, 783.99, 1046.5, 1318.51];
         seq.forEach((f, i) => tone(f, 0.3, { type: 'triangle', gain: 0.15, when: i * 0.09 }));
         tone(1046.5, 0.5, { type: 'sine', gain: 0.09, when: 0.5 });
         noise(0.04, 0.05, 6000, 0.02);
       },
       win10() {
+        if (!audioCtx || muted) return;
+        fanfareUntil = audioCtx.currentTime + 1.8;
         const seq = [392, 523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98, 2093];
         seq.forEach((f, i) => tone(f, 0.42, { type: 'triangle', gain: 0.16, when: i * 0.11 }));
         [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
@@ -205,6 +269,16 @@
   let confetti = [];
 
   let dangerMs = 0;
+  let highDrops = 0;
+  let dangerY = START_LINE;
+  let dangerActive = false;
+  let combo = 0;
+  let mergeCount = 0;
+  let roundPeak = 0;
+  // 难度记录仅在本次打开的页面内有效。
+  const difficulty = { early: 0, late: 0 };
+  let previousLoss = null;
+  const pendingDrops = []; // 按投放顺序保留尚未判定的头像
   let winShown = false;
   let shake = 0;
   let bannerTimer = 0;
@@ -229,8 +303,97 @@
     return false;
   }
 
-  function randomDropLevel() {
-    return 1 + Math.floor(Math.random() * DROP_POOL);
+  function finishPreviousRound() {
+    // 提前重开不计失败，已有的辅助也不清空。
+    if (!winShown && state !== 'over' && roundPeak < 9) return;
+    if (roundPeak >= 9) difficulty.early = Math.max(0, difficulty.early - 0.5);
+    if (winShown) difficulty.late = Math.max(0, difficulty.late - 0.5);
+
+    // 只有连续卡在同一阶段才增加辅助，每局只结算一次。
+    if (winShown || state !== 'over') {
+      previousLoss = null;
+      return;
+    }
+    const stage = roundPeak === 9 ? 'late' : 'early';
+    if (previousLoss === stage) difficulty[stage] = Math.min(1, difficulty[stage] + 0.5);
+    previousLoss = stage;
+  }
+
+  // 沿竖直投放路径找第一处接触，既用于判断配对，也用于估计堆高。
+  function firstContact(x, radius) {
+    let y = H - WALL_INSET - radius;
+    let hit = null;
+    for (const ball of balls) {
+      const dx = ball.position.x - x;
+      const span = radius + ball.circleRadius;
+      if (Math.abs(dx) >= span) continue;
+      const contactY = ball.position.y - Math.sqrt(span * span - dx * dx);
+      if (contactY < y) {
+        y = contactY;
+        hit = ball;
+      }
+    }
+    return { y, hit };
+  }
+
+  function canPairFromAbove(target) {
+    const radius = target.circleRadius;
+    const { y, hit } = firstContact(clampPreview(target.position.x, radius), radius);
+    return y >= SPAWN_Y && hit === target;
+  }
+
+  // 当前落点不能直接合成，且另有空位能让球至少再落下一个直径。
+  function stacksHigh(x, radius) {
+    const { y, hit } = firstContact(x, radius);
+    if (!hit || hit.plugin.level === currentLevel || y < SPAWN_Y) return false;
+    const edge = clampPreview(0, radius);
+    for (let i = 0; i <= 8; i++) {
+      const otherX = edge + (W - 2 * edge) * i / 8;
+      if (firstContact(otherX, radius).y >= y + 2 * radius) return true;
+    }
+    return false;
+  }
+
+  function lateLineY() {
+    // 偶尔叠高不调整。第 5 至第 10 次逐步补足后期空间。
+    const relief = clamp((highDrops - 4) / (HIGH_DROP_LIMIT - 4), 0, 1);
+    return LATE_LINE - MAX_EXTRA_LIFT * relief;
+  }
+
+  function dropChances() {
+    const help = roundPeak >= 9 ? difficulty.late : difficulty.early;
+    if (!help || winShown) return uniformDrops;
+
+    let top = H;
+    const matches = new Set();
+    for (const ball of balls) {
+      if (ball.speed > 1 || ball.plugin.merging) continue;
+      top = Math.min(top, ball.position.y - ball.circleRadius);
+      if (ball.plugin.level <= DROP_POOL && canPairFromAbove(ball)) {
+        matches.add(ball.plugin.level);
+      }
+    }
+    if (!matches.size || matches.size === DROP_POOL) return uniformDrops;
+
+    // 距危险线不到两颗最大投放球的直径时逐渐增加辅助。可配对等级平分增量。
+    const diameter = 2 * LEVELS[DROP_POOL - 1].r;
+    const pressure = clamp((dangerY + 2 * diameter - top) / (1.75 * diameter), 0, 1);
+    const bonus = 0.10 * help * pressure;
+    if (!bonus) return uniformDrops;
+    return uniformDrops.map((base, index) => matches.has(index + 1)
+      ? base + bonus / matches.size
+      : base - bonus / (DROP_POOL - matches.size));
+  }
+
+  function randomDropLevel(chances = uniformDrops) {
+    const draw = Math.random();
+    if (chances === uniformDrops) return 1 + Math.floor(draw * DROP_POOL);
+    let total = 0;
+    for (let i = 0; i < DROP_POOL; i++) {
+      total += chances[i];
+      if (draw < total) return i + 1;
+    }
+    return DROP_POOL;
   }
 
   function loadImages() {
@@ -302,8 +465,12 @@
     });
     Events.on(engine, 'afterUpdate', () => {
       nudgeBalancedBalls();
-      processMerges();
+      const merged = processMerges();
       containBalls();
+      if (state !== 'playing') return;
+      if (!merged) checkMissedDrops();
+      // 合成所在的物理步只重置计时，下一步才开始累计。
+      updateDanger(merged ? 0 : STEP);
     });
   }
 
@@ -324,7 +491,7 @@
     body.plugin = {
       isBall: true,
       level,
-      bornAt: performance.now(),
+      bornAt: engine.timing.timestamp,
       merging: false,
       previous: { x, y, angle },
     };
@@ -409,11 +576,70 @@
     }
   }
 
+  function removeBall(body) {
+    // 唤醒被移除的支撑，确保 collisionEnd 能让上面的球重新下落。
+    Sleeping.set(body, false);
+    balls.delete(body);
+    Composite.remove(world, body);
+  }
+
+  function checkMissedDrops() {
+    // 每颗单独等它停稳。后续投放还在下落，不能让之前的空投一直续连。
+    for (let i = pendingDrops.length - 1; i >= 0; i--) {
+      const drop = pendingDrops[i];
+      const body = drop.body;
+      if (balls.has(body) && !body.isSleeping && body.speed > 0.15) {
+        drop.stillMs = 0;
+        continue;
+      }
+      drop.stillMs += STEP;
+      if (drop.stillMs < 200) continue;
+      pendingDrops.splice(i, 1);
+      if (combo) {
+        combo = 0;
+        syncComboUI();
+      }
+    }
+  }
+
+  function matchDrop(a, b, mergedBody) {
+    const inPair = drop => drop.body === a || drop.body === b;
+    const first = pendingDrops.findIndex(inPair);
+    if (first < 0) return false;
+    pendingDrops.splice(first, 1);
+    // 两次快投互相合成只抵一投，剩下的一投按原顺序跟踪新头像。
+    const second = pendingDrops.find(inPair);
+    if (second) {
+      second.body = mergedBody;
+      second.stillMs = 0;
+    }
+    return true;
+  }
+
+  function comboMultiplier() {
+    return COMBO_MULTIPLIERS[Math.min(combo, COMBO_MULTIPLIERS.length) - 1];
+  }
+
+  function clearLevel(level) {
+    const cfg = LEVELS[level - 1];
+    for (const body of balls) {
+      if (body.plugin.level !== level) continue;
+      const { x, y } = body.position;
+      removeBall(body);
+      rings.push({ x, y, r: cfg.r, maxR: cfg.r * 2.6, life: 1, color: cfg.color });
+      burst(x, y, cfg.color, 12);
+    }
+  }
+
   function processMerges() {
-    if (!pendingMerges.length) return;
+    if (!pendingMerges.length) return false;
 
     const list = pendingMerges;
     pendingMerges = [];
+    const previousCombo = combo;
+    let indirectMerges = 0;
+    let winBody = null;
+    let reachedNine = false;
 
     for (const { a, b } of list) {
       if (!balls.has(a) || !balls.has(b)) continue;
@@ -422,15 +648,11 @@
       const x = (a.position.x + b.position.x) / 2;
       const y = (a.position.y + b.position.y) / 2;
 
-      // 清除旧球的休眠计数，移除支撑点时才能收到 collisionEnd。
-      Sleeping.set(a, false);
-      Sleeping.set(b, false);
-      balls.delete(a);
-      balls.delete(b);
-      Composite.remove(world, a);
-      Composite.remove(world, b);
+      removeBall(a);
+      removeBall(b);
 
       const newLevel = level + 1;
+      roundPeak = Math.max(roundPeak, newLevel);
       const cfg = LEVELS[newLevel - 1];
       const body = createBall(
         clamp(x, cfg.r + WALL_INSET, W - cfg.r - WALL_INSET),
@@ -444,7 +666,12 @@
       });
       Body.setAngularVelocity(body, (a.angularVelocity + b.angularVelocity) / 2);
 
-      addScore(cfg.score);
+      combo++;
+      mergeCount++;
+      if (!matchDrop(a, b, body)) indirectMerges++;
+      dangerMs = 0;
+      const points = cfg.score * comboMultiplier();
+      addScore(points);
       burst(x, y, cfg.color, 10 + newLevel * 2);
       rings.push({
         x, y,
@@ -455,46 +682,83 @@
       });
       floaters.push({
         x, y: y - 8,
-        text: '+' + cfg.score,
+        text: '+' + points,
         life: 1,
         color: '#ffe08a',
         size: 20 + Math.min(newLevel, 8),
       });
-      AudioFX.merge(newLevel);
+      AudioFX.merge(newLevel, combo);
+      if (combo >= 3) celebrateCombo(combo, x, y);
 
-      if (newLevel === 9) celebrateNine();
-      if (newLevel === MAX_LEVEL && !winShown) winGame(body);
+      if (newLevel === 9) reachedNine = true;
+      if (newLevel === MAX_LEVEL && !winShown) winBody = body;
     }
+    if (combo === previousCombo) return false;
+
+    // 先匹配所有直接参与的投放，别处滚出的合成再按投放顺序抵扣。
+    if (indirectMerges) pendingDrops.splice(0, indirectMerges);
+
+    // 同一步的配对先全部结算，跨过的每一档都清一次，移除本身不算合成。
+    for (let tier = Math.max(FIRST_CLEAR, previousCombo + 1); tier <= Math.min(LAST_CLEAR, combo); tier++) {
+      clearLevel(tier - FIRST_CLEAR + 1);
+    }
+    syncComboUI();
+    if (winBody) winGame(winBody);
+    else if (reachedNine) celebrateNine();
+    else if (combo >= 2) showCombo(combo);
+    return true;
   }
 
   function updateDanger(ms) {
+    // 首次合出第 9 级后留出更多空间。绘制、判负和出球共用移动中的危险线。
+    const target = roundPeak < 9 ? START_LINE : lateLineY();
+    if (dangerY > target) {
+      dangerY = Math.max(target, dangerY - (START_LINE - target) * ms / 400);
+    }
     let found = false;
-    const now = performance.now();
+    let aboveLine = false;
+    const now = engine.timing.timestamp;
 
     for (const body of balls) {
-      if (body.plugin.merging) continue;
-      if (now - body.plugin.bornAt < 1500) continue; // 刚投下的不算
-      if (body.position.y - body.circleRadius < DANGER_Y) {
-        found = true;
-        break;
-      }
+      if (body.plugin.merging || body.position.y - body.circleRadius >= dangerY) continue;
+      aboveLine = true;
+      if (now - body.plugin.bornAt < 1500) continue;
+      found = true;
+      break;
     }
 
     if (found) {
+      dangerActive = true;
       dangerMs += ms;
-      if (dangerMs > 1400) gameOver();
+      if (dangerMs > DANGER_LIMIT_MS) gameOver();
     } else {
       dangerMs = Math.max(0, dangerMs - ms * 2);
+      if (dangerActive && !aboveLine) {
+        dangerActive = false;
+        floaters.push({
+          x: W / 2, y: dangerY + 68, text: '绝处逢生！',
+          life: 1, color: '#a7ffdb', size: 34,
+        });
+        AudioFX.rescue();
+      }
     }
   }
 
   /* ---------------- 流程控制 ---------------- */
   function startRound() {
     AudioFX.unlock();
+    finishPreviousRound();
     clearField();
     clearEffects();
 
     score = 0;
+    combo = 0;
+    mergeCount = 0;
+    roundPeak = 0;
+    dangerY = START_LINE;
+    highDrops = 0;
+    pendingDrops.length = 0;
+    syncComboUI();
     bestAtRoundStart = best;
     syncScoreUI();
     currentLevel = randomDropLevel();
@@ -503,6 +767,8 @@
     previewX = clampPreview(W / 2);
     dropReadyAt = 0;
     dangerMs = 0;
+    dangerActive = false;
+    aiming = false;
     winShown = false;
     shake = 0;
 
@@ -538,13 +804,19 @@
     const x = clampPreview(worldX, cfg.r);
 
     if (dropBlocked(x, cfg.r)) return;
-    createBall(x, SPAWN_Y, currentLevel);
+    if (roundPeak < 9 && highDrops < HIGH_DROP_LIMIT && MAX_EXTRA_LIFT > 0 && stacksHigh(x, cfg.r)) {
+      highDrops++;
+    }
+    // 在创建新球前评估可配对位置，避免刚出手的球挡住目标。
+    const chances = dropChances();
+    const dropped = createBall(x, SPAWN_Y, currentLevel);
+    pendingDrops.push({ body: dropped, stillMs: 0 });
     AudioFX.drop();
     rings.push({ x, y: SPAWN_Y, r: cfg.r * 0.6, maxR: cfg.r * 1.5, life: 0.8, color: cfg.color });
 
     dropReadyAt = now + 320;
     currentLevel = nextLevel;
-    nextLevel = randomDropLevel();
+    nextLevel = randomDropLevel(chances);
     updateNextUI();
     previewX = clampPreview(previewX);
   }
@@ -621,6 +893,16 @@
   }
 
   /* ---------------- UI ---------------- */
+  function syncComboUI() {
+    comboEl.textContent = combo ? combo + ' 连击 · ×' + comboMultiplier() : '连击不限时';
+    comboEl.classList.toggle('active', combo >= 2);
+    clearTargets.forEach((target, i) => {
+      const tier = FIRST_CLEAR + i;
+      target.classList.toggle('cleared', combo >= tier);
+      target.classList.toggle('next', combo === tier - 1);
+    });
+  }
+
   function addScore(points) {
     if (points <= 0) return;
     score += points;
@@ -731,6 +1013,34 @@
   }
 
   /* ---------------- 特效 ---------------- */
+  function showCombo(count) {
+    // 快速连锁只保留最新的连击数，给头像和瞄准线留出空间。
+    floaters = floaters.filter(f => !f.combo);
+    const label = count + ' 连击' + (count >= FIRST_CLEAR ? '！' : '');
+    floaters.push({
+      x: W / 2, y: dangerY + 160, life: 1, combo: true,
+      text: label, size: Math.min(30 + count * 4, 58),
+      color: count >= FIRST_CLEAR ? '#ffda62' : '#fff1bd',
+    });
+  }
+
+  function celebrateCombo(count, x, y) {
+    const tier = Math.min(count, LAST_CLEAR);
+    shake = Math.max(shake, count > LAST_CLEAR ? 3 : (tier - 2) * 2);
+    burst(x, y, '#ffd04d', 14);
+    if (count >= FIRST_CLEAR && count <= LAST_CLEAR) {
+      rings.push({ x, y, r: 48, maxR: W * 0.82, life: 1, color: '#ffd369' });
+    }
+    if (count === 5 || count === 6) {
+      for (const side of [0.18, 0.82]) {
+        const color = side < 0.5 ? '#ff6984' : '#64eaff';
+        burst(W * side, H * 0.42, color, 30);
+        burst(W * side, H * 0.42, '#ffda64', 12);
+      }
+    }
+    if (count === 6) launchConfetti(80);
+  }
+
   function burst(x, y, color, count) {
     for (let i = 0; i < count; i++) {
       const angle = Math.random() * TAU;
@@ -831,7 +1141,6 @@
         Engine.update(engine, STEP);
         accumulator -= STEP;
         steps++;
-        if (state === 'playing') updateDanger(STEP);
         if (state !== 'playing') break;
       }
       if (steps >= 5) accumulator %= STEP;
@@ -871,9 +1180,10 @@
       );
     }
 
-    drawDangerLine(t);
+    if (!dangerActive) drawDangerLine(t);
     if (state === 'playing') drawAimGuide(t);
     drawBalls(t);
+    if (dangerActive) drawDangerLine(t);
     drawEffects();
 
     ctx.restore();
@@ -928,21 +1238,37 @@
 
   function drawDangerLine(t) {
     ctx.save();
+    const progress = dangerActive ? Math.min(1, dangerMs / DANGER_LIMIT_MS) : 0;
+    const lineColor = `rgb(255,${Math.round(190 - 124 * progress)},${Math.round(89 - 22 * progress)})`;
     ctx.setLineDash([10, 10]);
     ctx.lineDashOffset = -((t / 90) % 20);
-    ctx.strokeStyle = 'rgba(255,213,120,.38)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = dangerActive ? lineColor : 'rgba(255,213,120,.38)';
+    ctx.lineWidth = dangerActive ? 3 : 2;
     ctx.beginPath();
-    ctx.moveTo(10, DANGER_Y);
-    ctx.lineTo(W - 10, DANGER_Y);
+    ctx.moveTo(10, dangerY);
+    ctx.lineTo(W - 10, dangerY);
     ctx.stroke();
 
     ctx.setLineDash([]);
-    ctx.fillStyle = 'rgba(255,213,120,.5)';
-    ctx.font = '600 11px "PingFang SC","Microsoft YaHei",sans-serif';
-    ctx.textAlign = 'right';
+    if (progress > 0) {
+      ctx.fillStyle = lineColor;
+      ctx.fillRect(10, dangerY - 2, (W - 20) * progress, 4);
+    }
+    const left = previewX > W / 2;
+    let label = '危险线';
+    if (dangerActive) label = '压线！合成可重置';
+    else if (roundPeak < 9 && START_LINE > LATE_LINE) label = '合成亮好，危险线上移';
+    const x = left ? 12 : W - 12;
+    ctx.fillStyle = dangerActive ? '#ffdbac' : 'rgba(255,228,160,.72)';
+    ctx.font = '700 16px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = left ? 'left' : 'right';
     ctx.textBaseline = 'bottom';
-    ctx.fillText('危险线', W - 12, DANGER_Y - 5);
+    if (dangerActive) {
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#562417';
+      ctx.strokeText(label, x, dangerY - 6);
+    }
+    ctx.fillText(label, x, dangerY - 6);
     ctx.restore();
   }
 
@@ -1085,10 +1411,11 @@
 
   /* ---------------- 调试钩子（仅 ?debug=1 时启用） ---------------- */
   function setupDebug() {
-    const params = new URLSearchParams(window.location.search);
-    if (!params.has('debug')) return;
+    if (!debugMode) return;
 
     window.__suikaDebug = {
+      radii: [0, ...LEVELS.map(level => level.r)],
+      dropChances: () => dropChances().slice(),
       spawn(level, x = W / 2, y = 420) {
         return createBall(x, y, level).plugin.level;
       },
@@ -1103,6 +1430,18 @@
         return {
           state,
           score,
+          combo,
+          mergeCount,
+          pendingDrops: pendingDrops.length,
+          currentLevel,
+          nextLevel,
+          roundPeak,
+          dangerY,
+          highDrops,
+          lateLine: lateLineY(),
+          difficulty: { ...difficulty },
+          dangerMs,
+          dangerActive,
           best,
           ballCount: balls.size,
           levels: Array.from(balls).map((b) => b.plugin.level),

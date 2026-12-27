@@ -1,113 +1,17 @@
 // Run with: node tests/physics-stress.cjs
 'use strict';
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const { compileFunction } = require('node:vm');
 const Matter = require('../vendor/matter.min.js');
-
-const source = fs.readFileSync(path.join(__dirname, '../game.js'), 'utf8');
-const boot = compileFunction(source, [
-  'Matter', 'window', 'document', 'Image', 'Math', 'performance',
-  'requestAnimationFrame', 'localStorage', 'setTimeout', 'clearTimeout',
-]);
-const step = 1000 / 60;
+const { session: openSession, randomFrom, step, original } = require('./game-session.cjs');
 const width = 600, height = 840;
-const radii = [0, 32, 42, 54, 67, 81, 97, 115, 135, 157, 181];
+const tuning = process.argv.includes('--original') ? original : {};
+const baseLateLine = tuning === original ? original.dangerY : 264;
+let radii;
 const points = [0, 0, 10, 20, 30, 50, 80, 120, 170, 240, 360];
 const totals = { rounds: 0, attempts: 0, drops: 0, merges: 0, gameOvers: 0, steps: 0, maxPenetration: 0 };
-const noop = () => {};
 
-function randomFrom(seed) {
-  return () => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return seed / 4294967296;
-  };
-}
-
-function element() {
-  const listeners = new Map();
-  return {
-    classList: { add: noop, remove: noop, toggle: noop },
-    setAttribute: noop,
-    addEventListener: (name, handler) => listeners.set(name, handler),
-    fire: (name, data = {}) => listeners.get(name)({ preventDefault: noop, ...data }),
-  };
-}
-
-async function session(label, seed, dropQueue = '') {
-  // Use the real page initialization, inputs, animation loop and vendored solver.
-  // Only the browser surfaces and wall clock are replaced.
-  const canvas = element();
-  const ctx = {};
-  for (const name of ['save', 'restore', 'setTransform', 'clearRect', 'fillRect', 'strokeRect',
-    'beginPath', 'moveTo', 'lineTo', 'stroke', 'fill', 'arc', 'clip', 'rotate', 'translate',
-    'drawImage', 'setLineDash', 'fillText', 'strokeText']) ctx[name] = noop;
-  const gradient = { addColorStop: noop };
-  ctx.createLinearGradient = ctx.createRadialGradient = () => gradient;
-  canvas.getContext = () => ctx;
-  canvas.getBoundingClientRect = () => ({ left: 0, width });
-  canvas.clientWidth = width;
-  canvas.clientHeight = height;
-  const elements = new Map([['#game', canvas]]);
-  const get = (id) => {
-    if (!elements.has(id)) elements.set(id, element());
-    return elements.get(id);
-  };
-  const win = Object.assign(element(), { location: { search: '?debug=1' } });
-  const math = Object.create(Math);
-  math.random = randomFrom(seed);
-  let now = 0, frame, engine;
-  const Engine = { ...Matter.Engine, create(opts) { return engine = Matter.Engine.create(opts); } };
-  class Image { set src(file) { this.file = file; this.onload(); } }
-  boot({ ...Matter, Engine }, win, { querySelector: get }, Image, math, { now: () => now },
-    (cb) => { frame = cb; }, { getItem: () => null, setItem: noop }, noop, noop);
-  await new Promise(setImmediate);
-  const debug = win.__suikaDebug;
-  assert.ok(debug, 'game initialization');
-  // Replay the captured level queue only while start/drop inputs draw a new level.
-  // A rejected input consumes no random draw and keeps the same ball available.
-  let drawn = 0;
-  const random = math.random;
-  function input(action) {
-    math.random = () => drawn < dropQueue.length ? (Number(dropQueue[drawn++]) - 0.5) / 5 : random();
-    action();
-    math.random = random;
-  }
-  input(() => get('#startBtn').fire('click'));
-
-  // Registered after the game's own afterUpdate handler: inspect every completed
-  // physics step, including intermediate steps in a long frame and the winning step.
-  let ticks = 0;
-  Matter.Events.on(engine, 'afterUpdate', () => {
-    ticks++;
-    totals.steps++;
-    for (const b of engine.world.bodies) {
-      if (b.isStatic) continue;
-      const { x, y } = b.position;
-      const r = b.circleRadius;
-      const penetration = Math.max(r - x, x + r - width, y + r - height, 0);
-      if (!Number.isFinite(x + y + b.angle + b.velocity.x + b.velocity.y + b.angularVelocity)
-          || penetration > 1) {
-        assert.fail(`${label}, seed ${seed}, step ${ticks}, level ${b.plugin.level}, (${x}, ${y}), penetration ${penetration}`);
-      }
-      totals.maxPenetration = Math.max(totals.maxPenetration, penetration);
-    }
-  });
-  return {
-    debug, get, ctx, win, engine,
-    get now() { return now; },
-    advance(dt = step) { now += dt; frame(now); },
-    spawn(level, x, y) {
-      debug.spawn(level, x, y);
-      return engine.world.bodies.at(-1);
-    },
-    drop(x, pointerType = 'mouse') {
-      const event = { clientX: x, pointerType, pointerId: 1 };
-      canvas.fire('pointerdown', event);
-      input(() => canvas.fire('pointerup', event));
-    },
-  };
+function session(label, seed, queue) {
+  return openSession(label, seed, queue, { tuning, totals });
 }
 
 async function play(mode, seed, queue = '') {
@@ -147,7 +51,7 @@ async function play(mode, seed, queue = '') {
     totals.rounds++;
     totals.attempts += attempts;
     totals.drops += drops;
-    totals.merges += drops - end.ballCount;
+    totals.merges += end.mergeCount; // Cleared balls no longer count as merges.
     totals.gameOvers += Number(end.state === 'over');
   }
 }
@@ -196,19 +100,22 @@ async function inputAndMotion() {
   s.drop(300, 'touch');
   s.win.fire('keydown', { key: 'Enter' });
   assert.equal(s.debug.state().ballCount, 1);
+  assert.equal(s.debug.state().pendingDrops, 0);
   assert.equal(s.get('#nextImg').src, next);
   s.drop(550, 'touch');
   assert.equal(s.debug.state().ballCount, 2);
   assert.equal(s.engine.world.bodies.at(-1).plugin.level, Number(current.match(/lv(\d+)/)[1]));
   s.drop(40);
   assert.equal(s.debug.state().ballCount, 2, 'successful drops start the cooldown');
+  assert.equal(s.debug.state().pendingDrops, 1, 'rejected drops must not break a combo');
   s.advance(330);
   s.win.fire('keydown', { key: 'ArrowLeft' });
   s.drop(40);
   assert.equal(s.debug.state().ballCount, 3);
 
   const merge = await session('moving merge', 7);
-  const a = merge.spawn(1, 250, 400), b = merge.spawn(1, 313, 400);
+  const a = merge.spawn(1, 250, 400);
+  const b = merge.spawn(1, 250 + 2 * radii[1] - 2, 400);
   for (const ball of [a, b]) {
     Matter.Body.setVelocity(ball, { x: 3, y: 2 });
     Matter.Body.setAngularVelocity(ball, 0.04);
@@ -234,6 +141,274 @@ async function inputAndMotion() {
   const halfway = poses.at(-1);
   assert.ok(Math.abs(halfway.y - (400 + ball.position.y) / 2) < 1e-8);
   assert.ok(Math.abs(halfway.angle - (3.2 + ball.angle) / 2) < 1e-8);
+}
+
+async function comboClears() {
+  const s = await session('progressive clears', 12, '451');
+  for (const x of [100, 300, 500]) s.debug.mergePair(1, x, 700);
+  for (let i = 0; i < 305; i++) s.advance();
+  assert.equal(s.debug.state().combo, 3, 'waiting to aim must not expire a combo');
+  assert.equal(s.debug.state().score, 10 + 15 + 20);
+
+  s.spawn(1, 80, 300);
+  s.spawn(3, 480, 300);
+  s.spawn(4, 300, 300);
+  s.drop(300);
+  for (let i = 0; i < 60; i++) s.advance();
+  assert.equal(s.debug.state().combo, 4);
+  assert.deepEqual(s.debug.state().levels, [2, 2, 2, 3, 5]);
+  assert.equal(s.debug.state().score, 45 + 50 * 3);
+
+  // Both pairs must merge before the fifth and sixth clears, including the new twos.
+  s.debug.mergePair(1, 120, 150);
+  s.debug.mergePair(1, 480, 150);
+  s.spawn(1, 300, 150);
+  s.advance(step + 0.01);
+  assert.deepEqual(s.debug.state().levels, [5, 1], 'do not repeat the fourth clear');
+  assert.equal(s.debug.state().combo, 6);
+  assert.equal(s.debug.state().score, 195 + 40 + 50);
+  s.debug.mergePair(2, 120, 150);
+  s.advance(step + 0.01);
+  assert.deepEqual(s.debug.state().levels, [5, 1, 3]);
+  assert.equal(s.debug.state().score, 285 + 20 * 5);
+
+  // Removing a sleeping support on four must let the ball above roll into five.
+  const cascade = await session('clear support', 32);
+  const floor = height - 3;
+  const lower = cascade.spawn(1, 300, floor - radii[1]);
+  const upper = cascade.spawn(2, 300, lower.position.y - radii[1] - radii[2] + 1);
+  cascade.spawn(2, 300 - 2 * radii[2] + 4, floor - radii[2]);
+  cascade.advance(step + 0.01);
+  Matter.Sleeping.set(upper, true);
+  Matter.Sleeping.set(lower, true);
+  for (const x of [70, 190, 400, 540]) cascade.debug.mergePair(1, x, 170);
+  cascade.advance(step + 0.01);
+  assert.equal(cascade.debug.state().combo, 4);
+  for (let i = 0; i < 60 && cascade.debug.state().combo < 5; i++) cascade.advance();
+  assert.equal(cascade.debug.state().combo, 5);
+  assert.deepEqual(cascade.debug.state().levels, [3]);
+}
+
+async function rapidDrops() {
+  const s = await session('rapid drops', 7, '113');
+  s.drop(120);
+  for (let i = 0; i < 21; i++) s.advance();
+  s.drop(120);
+  assert.equal(s.debug.state().pendingDrops, 2);
+  for (let i = 0; i < 90 && !s.debug.state().score; i++) s.advance();
+  assert.equal(s.debug.state().combo, 1, 'wait for the pile to settle');
+  assert.equal(s.debug.state().pendingDrops, 1);
+  for (let i = 0; i < 180; i++) s.advance();
+  assert.equal(s.debug.state().combo, 0, 'one merge cannot cover two drops');
+  s.debug.mergePair(3, 420, 600);
+  s.advance(step + 0.01);
+  assert.equal(s.debug.state().score, 10 + 30);
+
+  // A later throw in a separate lane must not postpone a settled miss.
+  const miss = await session('unrelated drop', 12, '314');
+  miss.debug.mergePair(1, 100, 700);
+  miss.debug.mergePair(1, 300, 700);
+  for (let i = 0; i < 120; i++) miss.advance();
+  assert.equal(miss.debug.state().combo, 2);
+  miss.drop(500);
+  for (let i = 0; i < 55; i++) miss.advance();
+  miss.drop(200);
+  for (let i = 0; i < 50; i++) miss.advance();
+  const [landed, falling] = miss.debug.bodies().slice(2);
+  assert.ok(landed.y > 780 && landed.speed < 0.1 && falling.vy > 10);
+  assert.equal(miss.debug.state().combo, 0, 'another falling ball cannot carry a missed combo');
+
+  // The same two merges can reach collisionStart in either order. The third
+  // throw, still in flight, must be the one left to settle in both cases.
+  for (const [direct, indirect] of [[100, 335], [335, 100]]) {
+    const pair = await session('simultaneous throws', 12, '1135');
+    for (const x of [100, 220]) {
+      pair.drop(x);
+      pair.advance(330);
+    }
+    pair.drop(500);
+    const [a, b] = pair.engine.world.bodies.filter(body => !body.isStatic);
+    Matter.Body.setPosition(a, { x: direct - 25, y: 780 });
+    Matter.Body.setPosition(b, { x: direct + 25, y: 780 });
+    pair.debug.mergePair(1, indirect, 780);
+    for (let i = 0; i < 41; i++) pair.advance();
+    assert.equal(pair.debug.state().combo, 2);
+    assert.equal(pair.debug.state().pendingDrops, 1);
+    for (let i = 0; i < 120; i++) pair.advance();
+    assert.equal(pair.debug.state().combo, 0);
+  }
+}
+
+async function dangerResets() {
+  const s = await session('last-second merges', 15);
+  // Keep one old ball over the line, away from the merging pairs.
+  Matter.Sleeping.set(s.spawn(4, 100, 110), true);
+  const tick = () => s.advance(step + 0.001);
+  for (let i = 0; i < 180 && s.debug.state().dangerMs < 1370; i++) tick();
+  assert.ok(s.debug.state().dangerMs >= 1370);
+  s.debug.mergePair(1, 420, 680);
+  tick();
+  assert.equal(s.debug.state().dangerMs, 0, 'the merging step must not consume grace time');
+  for (let i = 0; i < 30; i++) tick();
+  assert.ok(s.debug.state().dangerMs >= 490);
+  s.debug.mergePair(9, 300, 420);
+  tick();
+  assert.equal(s.debug.state().state, 'paused');
+  s.advance(5000);
+  assert.equal(s.debug.state().dangerMs, 0);
+  s.get('#continueBtn').fire('click');
+  for (let i = 0; i < 83; i++) tick();
+  assert.equal(s.debug.state().combo, 2);
+  assert.equal(s.debug.state().state, 'playing');
+  tick();
+  tick();
+  assert.equal(s.debug.state().state, 'over', 'persistent danger must still end the round');
+  s.get('#restartBtn').fire('click');
+  assert.equal(s.debug.state().combo, 0);
+  assert.equal(s.debug.state().dangerMs, 0);
+}
+
+function loseAndRetry(s) {
+  // Hold the pile over the line until both the spawn grace and warning expire.
+  Matter.Sleeping.set(s.spawn(4, 100, 110), true);
+  for (let i = 0; i < 190 && s.debug.state().state === 'playing'; i++) s.advance();
+  assert.equal(s.debug.state().state, 'over');
+  s.start('#againBtn');
+  assert.equal(s.debug.state().roundPeak, 0);
+}
+
+async function highDropRelief() {
+  // A direct pair above a deep gap is a merge opportunity, not a high stack.
+  const pair = await session('pair above a gap', 106, '111');
+  Matter.Sleeping.set(pair.spawn(1, 90, 410), true);
+  pair.drop(90);
+  assert.equal(pair.debug.state().ballCount, 2);
+  assert.equal(pair.debug.state().highDrops, 0);
+
+  const maxLiftLine = tuning === original ? original.dangerY : 186;
+  const midpoint = (baseLateLine + maxLiftLine) / 2;
+  const cases = [[0, baseLateLine], [4, baseLateLine], [7, midpoint], [10, maxLiftLine], [11, maxLiftLine]];
+  for (const [count, target] of cases) {
+    const s = await session('high drops ' + count, 107, '1'.repeat(16));
+    const opening = s.debug.state().dangerY;
+    Matter.Sleeping.set(s.spawn(2, 50, opening + 32 + radii[2]), true);
+    for (let i = 0; i < count; i++) {
+      s.drop(50);
+      // Park each accepted ball away from the lane so only cooldown blocks the retry.
+      const ball = s.engine.world.bodies.at(-1);
+      Matter.Body.setPosition(ball, { x: 55 + 80 * (i % 7), y: 790 - 80 * Math.floor(i / 7) });
+      Matter.Sleeping.set(ball, true);
+      s.drop(50);
+      assert.equal(s.debug.state().ballCount, i + 2);
+      assert.equal(s.debug.state().highDrops, tuning === original ? 0 : Math.min(i + 1, 10));
+      for (let tick = 0; tick < 20; tick++) s.advance(step + 0.001);
+    }
+    assert.equal(s.debug.state().dangerY, opening);
+    s.debug.mergePair(8, 330, 395);
+    s.advance(step + 0.01);
+    assert.equal(s.debug.state().roundPeak, 9);
+    for (let tick = 0; tick < 24; tick++) s.advance();
+    assert.ok(Math.abs(s.debug.state().dangerY - target) < 1e-6, 'line after ' + count + ' high drops');
+    loseAndRetry(s);
+    assert.equal(s.debug.state().highDrops, 0);
+    assert.equal(s.debug.state().lateLine, baseLateLine);
+    assert.equal(s.debug.state().dangerY, opening);
+  }
+}
+
+async function adaptiveDifficulty() {
+  // A draw of 0.43 normally gives level 3. With a full bonus on level 2
+  // its range expands from [0.2, 0.4) to [0.175, 0.475).
+  const early = await openSession('early losses', 101, '', { tuning, totals, draw: () => 0.43 });
+  for (let i = 0; i < 3; i++) {
+    early.drop(300);
+    early.get('#restartBtn').fire('click');
+  }
+  assert.equal(early.debug.state().difficulty.early, 0, 'restarts must not farm assistance');
+  loseAndRetry(early);
+  assert.equal(early.debug.state().difficulty.early, 0, 'one loss does not start a streak bonus');
+  loseAndRetry(early);
+  assert.ok(early.debug.state().difficulty.early > 0);
+  loseAndRetry(early);
+  const uniform = [0.2, 0.2, 0.2, 0.2, 0.2];
+  const nearLine = early.debug.state().dangerY + 10;
+  Matter.Sleeping.set(early.spawn(3, 110, height - 3 - radii[3]), true);
+  assert.deepEqual(early.debug.dropChances(), uniform, 'no bias on a low pile');
+  Matter.Sleeping.set(early.spawn(6, 110, nearLine + radii[6]), true);
+  assert.deepEqual(early.debug.dropChances(), uniform, 'a buried target cannot be paired');
+  Matter.Sleeping.set(early.spawn(2, 510, nearLine + radii[2]), true);
+  assert.ok(Math.abs(early.debug.dropChances()[1] - 0.30) < 1e-10);
+  assert.ok(Math.abs(early.debug.dropChances()[2] - 0.175) < 1e-10);
+  assert.equal(early.debug.state().nextLevel, 3);
+  early.drop(300);
+  assert.equal(early.debug.state().currentLevel, 3);
+  assert.equal(early.debug.state().nextLevel, 2);
+
+  const s = await session('stuck on nine', 102);
+  assert.equal(s.debug.state().difficulty.early, 0, 'a fresh page forgets earlier losses');
+  const openingLine = s.debug.state().dangerY;
+  const lateLine = baseLateLine;
+  if (tuning === original) assert.equal(openingLine, original.dangerY);
+  else {
+    assert.equal(openingLine, 333);
+    // The same stack should stop triggering a warning as the line rises past it.
+    const top = (openingLine + lateLine) / 2;
+    Matter.Sleeping.set(s.spawn(1, 75, top + radii[1]), true);
+    for (let i = 0; i < 120; i++) s.advance();
+    assert.ok(s.debug.state().dangerActive);
+  }
+  for (let i = 0; i < 2; i++) {
+    const preview = s.get('#nextImg').src;
+    const { currentLevel, nextLevel } = s.debug.state();
+    s.debug.mergePair(8, 300, 630);
+    s.advance(step + 0.01);
+    assert.equal(s.debug.state().roundPeak, 9);
+    // The merge itself consumes no warning time. The line then travels for 400 ms.
+    for (let tick = 0; tick < 12; tick++) s.advance();
+    assert.ok(Math.abs(s.debug.state().dangerY - (openingLine + lateLine) / 2) < 1e-6);
+    for (let tick = 0; tick < 12; tick++) s.advance();
+    assert.ok(Math.abs(s.debug.state().dangerY - lateLine) < 1e-6);
+    assert.equal(s.debug.state().dangerActive, false);
+    assert.equal(s.debug.state().dangerMs, 0);
+    assert.equal(s.debug.state().currentLevel, currentLevel);
+    assert.equal(s.debug.state().nextLevel, nextLevel);
+    assert.equal(s.get('#nextImg').src, preview);
+    loseAndRetry(s);
+    assert.equal(s.debug.state().dangerY, openingLine, 'retry restores the opening line');
+    if (i === 0) assert.equal(s.debug.state().difficulty.late, 0);
+  }
+  const { early: beforeNine, late } = s.debug.state().difficulty;
+  assert.equal(beforeNine, 0);
+  assert.ok(late > 0 && late <= 1);
+
+  // A single exposed match near the line. Keep it fixed across the level-nine merge.
+  Matter.Sleeping.set(s.spawn(3, 80, nearLine + radii[3]), true);
+  assert.deepEqual(s.debug.dropChances(), uniform);
+  const { currentLevel, nextLevel } = s.debug.state();
+  s.debug.mergePair(8, 300, 630);
+  s.advance(step + 0.01);
+  assert.equal(s.debug.state().currentLevel, currentLevel);
+  assert.equal(s.debug.state().nextLevel, nextLevel);
+  const single = s.debug.dropChances();
+  assert.ok(single[2] > 0.2 && single[2] <= 0.3 + 1e-10);
+  Matter.Sleeping.set(s.spawn(2, 520, nearLine + radii[2]), true);
+  const chances = s.debug.dropChances();
+  assert.ok(chances[1] > 0.2 && chances[2] > 0.2);
+  assert.ok(chances[1] + chances[2] <= 0.5 + 1e-10, 'matches share the probability boost');
+  assert.ok(Math.abs(chances.reduce((sum, p) => sum + p, 0) - 1) < 1e-10);
+  s.drop(300);
+  assert.equal(s.debug.state().currentLevel, nextLevel, 'honor the announced preview');
+
+  // Merge the existing nine into a red center, then keep playing past the win.
+  s.spawn(9, 300, 630 - 2 * radii[9] + 5);
+  s.advance(step + 0.01);
+  assert.equal(s.debug.state().state, 'paused');
+  s.get('#continueBtn').fire('click');
+  assert.equal(s.debug.state().roundPeak, 10);
+  assert.deepEqual(s.debug.dropChances(), uniform);
+  loseAndRetry(s);
+  assert.equal(s.debug.state().difficulty.early, 0, 'a continued win is not a loss');
+  assert.ok(s.debug.state().difficulty.late < late, 'a win reduces assistance');
 }
 
 async function boundaryVelocities() {
@@ -285,9 +460,14 @@ async function supports() {
   console.log('91 centered combinations passed; slowest roll in seconds:', (slowest / 60).toFixed(2));
   for (const pocket of ['two balls', 'wall and ball']) {
     const s = await session(pocket, 9);
-    s.spawn(9, 157, 683);
-    s.spawn(8, 465, 705);
-    const upper = pocket === 'two balls' ? s.spawn(2, 325, 490) : s.spawn(1, 32, 485);
+    s.spawn(9, radii[9], height - radii[9]);
+    s.spawn(8, width - radii[8], height - radii[8]);
+    // Keep the test ball wider than the opening between the two supports.
+    const gap = width - 2 * (radii[9] + radii[8]);
+    const bridge = radii.findIndex((r, level) => level >= 2 && r * 2 > gap + 8);
+    const upper = pocket === 'two balls'
+      ? s.spawn(bridge, 2 * radii[9] + gap / 2, 480)
+      : s.spawn(1, 32, 485);
     for (let i = 0; i < 450; i++) s.advance();
     // The detector skips pairs of sleeping bodies. Check their actual shapes.
     const contacts = Matter.Query.collides(upper, s.engine.world.bodies.filter(b => b !== upper));
@@ -302,7 +482,10 @@ async function supports() {
 }
 
 async function densePiles() {
-  for (const seed of [18, 20, 22, 25, 40]) {
+  // These queues still leave a dense pile after the combo clears have settled.
+  // Use a separate dense fixture for each geometry, keeping the same thresholds.
+  const seeds = tuning === original ? [17, 98, 111, 180, 183] : [331, 368, 421, 464, 470];
+  for (const seed of seeds) {
     const choose = randomFrom(seed);
     let queue = '';
     for (let i = 0; i < 120; i++) queue += 1 + Math.floor(choose() * 3);
@@ -339,7 +522,7 @@ async function wakeAfterContactChanges() {
   assert.equal(Matter.Query.collides(upper, [base]).length, 1);
 
   const startY = upper.position.y;
-  const partner = s.spawn(6, base.position.x + 193, base.position.y);
+  const partner = s.spawn(6, base.position.x + 2 * radii[6] - 1, base.position.y);
   Matter.Body.setVelocity(partner, { x: -0.1, y: 0 });
   for (let i = 0; i < 100; i++) {
     s.advance();
@@ -362,16 +545,22 @@ async function wakeAfterContactChanges() {
 }
 
 (async () => {
+  radii = (await session('dimensions', 0)).debug.radii;
   // Captured from the two original escaping rounds, in drop order.
   await play('alternating', 38, '2411344125452234341313232413311532351312445543443131434435535155');
   await play('right', 40, '25132515153143544455312422432242411311534215333525543235113');
   await boundaryVelocities();
   await inputAndMotion();
+  await comboClears();
+  await rapidDrops();
+  await dangerResets();
+  await highDropRelief();
+  await adaptiveDifficulty();
   await supports();
   await densePiles();
   await wakeAfterContactChanges();
   await floorMerges();
-  console.log('Passed known seeds 38/40, input, interpolation, rolling, supports, and 144 floor merges.');
+  console.log('Passed seeds 38/40, input, combos, clears, danger resets, interpolation, rolling, supports, and 144 floor merges.');
   for (const mode of ['left', 'right', 'alternating', 'random', 'crowded']) {
     for (let seed = 1; seed <= 40; seed++) await play(mode, seed);
   }

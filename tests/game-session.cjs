@@ -44,7 +44,7 @@ async function session(label, seed, dropQueue = '', options = {}) {
   const canvas = element();
   const ctx = {};
   for (const name of ['save', 'restore', 'setTransform', 'clearRect', 'fillRect', 'strokeRect',
-    'beginPath', 'moveTo', 'lineTo', 'stroke', 'fill', 'arc', 'clip', 'rotate', 'translate',
+    'beginPath', 'moveTo', 'lineTo', 'stroke', 'fill', 'arc', 'clip', 'rotate', 'translate', 'scale',
     'drawImage', 'setLineDash', 'fillText', 'strokeText']) ctx[name] = noop;
   const gradient = { addColorStop: noop };
   ctx.createLinearGradient = ctx.createRadialGradient = () => gradient;
@@ -64,7 +64,19 @@ async function session(label, seed, dropQueue = '', options = {}) {
   let now = 0, frame, engine;
   const Engine = { ...Matter.Engine, create(opts) { return engine = Matter.Engine.create(opts); } };
   class Image { set src(file) { this.file = file; this.onload(); } }
-  boot({ ...Matter, Engine }, win, { querySelector: get }, Image, math, { now: () => now },
+  const document = {
+    ...element(),
+    querySelector: get,
+    createElement(name) {
+      assert.equal(name, 'canvas');
+      // Keep the original image identity on each pre-rendered sprite.
+      const surface = {};
+      const context = { ...ctx, drawImage(image) { surface.file = image.file; } };
+      surface.getContext = () => context;
+      return surface;
+    },
+  };
+  boot({ ...Matter, Engine }, win, document, Image, math, { now: () => now },
     (cb) => { frame = cb; }, { getItem: () => null, setItem: noop }, noop, noop);
   await new Promise(setImmediate);
   const debug = win.__suikaDebug;
@@ -102,7 +114,7 @@ async function session(label, seed, dropQueue = '', options = {}) {
     }
   });
   return {
-    debug, get, ctx, win, engine, start,
+    debug, get, ctx, win, document, engine, start,
     get now() { return now; },
     advance(dt = step) { now += dt; frame(now); },
     spawn(level, x, y) {

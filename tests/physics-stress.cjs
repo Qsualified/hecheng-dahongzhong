@@ -105,7 +105,9 @@ async function steadyDropPreview() {
       const frames = [];
       let pose;
       s.ctx.translate = (x, y) => { pose = { x, y }; };
-      s.ctx.drawImage = img => frames.push({ ...pose, file: img.file });
+      s.ctx.drawImage = img => {
+        if (img.file) frames.push({ ...pose, file: img.file });
+      };
       s.drop(300, 'touch');
       const readyAt = s.debug.state().dropReadyAt;
       assert.equal(readyAt, 320);
@@ -125,6 +127,103 @@ async function steadyDropPreview() {
       }
     }
   }
+
+  // A smaller next ball can reach closer to the wall under the same pointer.
+  for (const edge of [0, width]) {
+    const s = await session('resize at wall', 7, '512');
+    let preview;
+    s.ctx.translate = x => { preview = x; };
+    s.drop(edge);
+    for (let i = 0; i < 45; i++) s.advance();
+    s.drop(edge);
+    assert.equal(preview, s.engine.world.bodies.at(-1).position.x);
+  }
+}
+
+async function responsiveControls() {
+  let heldPosition;
+  for (const hz of [30, 60, 120, 144]) {
+    const s = await session('buffered release', 13, '1234');
+    s.drop(120);
+    const advanceTo = ms => {
+      while (s.now < ms) s.advance(Math.min(ms - s.now, 1000 / hz));
+    };
+    advanceTo(100);
+    s.drop(220);
+    assert.equal(s.debug.state().queuedX, null, 'ignore accidental double taps');
+    advanceTo(250);
+    s.drop(300, 'touch');
+    advanceTo(300);
+    s.drop(460, 'touch');
+    advanceTo(319);
+    assert.ok(Math.abs(s.debug.state().queuedX - 460) < 1e-8, 'keep only the latest release');
+    assert.deepEqual(s.debug.state().levels, [1]);
+    s.advance(1000 / hz);
+    assert.deepEqual(s.debug.state().levels, [1, 2]);
+    assert.ok(Math.abs(s.engine.world.bodies.at(-1).position.x - 460) < 1e-8);
+    assert.equal(s.debug.state().queuedX, null);
+    assert.equal(s.debug.state().nextLevel, 4);
+
+    const keys = await session('held arrows', 1, '123');
+    let x = width / 2;
+    keys.ctx.translate = value => { x = value; };
+    keys.win.fire('keydown', { key: 'ArrowRight' });
+    for (let frame = 0; frame < hz / 3; frame++) {
+      const previous = x;
+      if (frame === 4) {
+        keys.get('#game').fire('pointermove', { pointerType: 'mouse', pointerId: 1, clientX: 42 });
+      }
+      keys.advance(1000 / hz);
+      assert.ok(x > previous, 'a held key moves every frame without OS repeat');
+    }
+    heldPosition ??= x;
+    assert.ok(Math.abs(x - heldPosition) < 1, 'aim speed must be independent of refresh rate');
+    keys.win.fire('keyup', { key: 'ArrowRight' });
+    const released = x;
+    keys.advance(80);
+    assert.equal(x, released);
+    keys.win.fire('keydown', { key: ' ' });
+    assert.equal(keys.engine.world.bodies.at(-1).position.x, released);
+  }
+
+  const touch = await session('pointer ownership', 4, '123');
+  const canvas = touch.get('#game');
+  const first = { pointerType: 'touch', pointerId: 1, clientX: 150 };
+  const second = { ...first, pointerId: 2, clientX: 440, isPrimary: false };
+  canvas.fire('pointerdown', first);
+  canvas.fire('pointerdown', second);
+  canvas.fire('pointermove', second);
+  canvas.fire('pointerup', second);
+  assert.equal(touch.debug.state().ballCount, 0, 'another finger cannot release the shot');
+  canvas.fire('pointerup', { ...first, clientX: 225 });
+  assert.equal(touch.engine.world.bodies.at(-1).position.x, 225);
+  for (const event of ['pointercancel', 'lostpointercapture']) {
+    canvas.fire('pointerdown', first);
+    canvas.fire(event, first);
+    touch.advance(330);
+    canvas.fire('pointerup', first);
+    assert.equal(touch.debug.state().ballCount, 1);
+  }
+
+  const cancel = await session('focus loss', 2, '123');
+  cancel.drop(250);
+  cancel.advance(300);
+  cancel.win.fire('keydown', { key: 'Enter' });
+  assert.equal(cancel.debug.state().queuedX, 250);
+  cancel.win.fire('blur');
+  cancel.advance(60);
+  assert.equal(cancel.debug.state().queuedX, null);
+  assert.deepEqual(cancel.debug.state().levels, [1]);
+
+  cancel.drop(420);
+  cancel.advance(275);
+  cancel.drop(330);
+  cancel.win.fire('keydown', { key: 'ArrowLeft' });
+  assert.equal(cancel.debug.state().queuedX, null, 're-aiming cancels a buffered release');
+  cancel.document.fire('visibilitychange');
+  cancel.advance(80);
+  cancel.win.fire('keydown', { key: 'Enter' });
+  assert.equal(cancel.engine.world.bodies.at(-1).position.x, 322, 'no held arrow after tab switch');
 }
 
 async function inputAndMotion() {
@@ -251,7 +350,7 @@ async function inputAndMotion() {
   anim.ctx.rotate = value => { angle = value; };
   const poses = [];
   anim.ctx.drawImage = img => {
-    if (img.file.endsWith('lv01.png')) poses.push({ y, angle });
+    if (img.file?.endsWith('lv01.png')) poses.push({ y, angle });
   };
   anim.advance();
   anim.advance(step / 2);
@@ -394,6 +493,7 @@ async function boxSkill() {
     for (let i = 0; i < 19; i++) s.advance();
     s.drop(100);
     assert.equal(state().boxSkill, 'selected', 'cooldown must preserve the skill');
+    assert.equal(state().queuedX, null, 'never buffer an early wildcard release');
     s.advance();
 
     // Alternate creation order to exercise both sides of the Matter collision pair.
@@ -844,6 +944,7 @@ async function wakeAfterContactChanges() {
   await play('right', 40, '25132515153143544455312422432242411311534215333525543235113');
   await boundaryVelocities();
   await steadyDropPreview();
+  await responsiveControls();
   await inputAndMotion();
   await comboClears();
   await rapidDrops();

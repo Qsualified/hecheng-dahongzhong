@@ -30,6 +30,9 @@
   const BOX_LEVEL = 0;       // 王纸箱单独占用 0 号，普通球仍从 1 级开始
   const BOX_SCORE = 10000;
   const STEP = 1000 / 60;
+  const DROP_COOLDOWN_MS = 320;
+  const DROP_BUFFER_MS = 110;
+  const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   const TAU = Math.PI * 2;
   const BALANCE_SLOPE = Math.tan(6 * Math.PI / 180);
   const ROLL_NUDGE = 0.9; // 每个物理步的水平速度增量
@@ -59,7 +62,9 @@
   const $ = (sel) => document.querySelector(sel);
 
   const canvas = $('#game');
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const background = document.createElement('canvas');
+  let resizePending = true;
   const scoreEl = $('#score');
   const comboEl = $('#combo');
   const clearTargets = [$('#clear1'), $('#clear2'), $('#clear3')];
@@ -256,7 +261,7 @@
   /* ---------------- 游戏状态 ---------------- */
   let engine = null;
   let world = null;
-  let images = [];
+  let sprites = [];
 
   let state = 'ready';            // ready | playing | paused | over
   let score = 0;
@@ -266,12 +271,16 @@
   let currentLevel = 1;
   let nextLevel = 2;
   let boxSkill = 'locked';
-  let previewX = W / 2;
-  let aiming = false;
+  // 保留指针原始位置，换球后用新半径重新算边界。
+  let targetX = W / 2;
+  let activePointer = null;
+  const heldArrows = new Set();
+  let aimSpeed = 0; // 逻辑坐标单位 / 毫秒
   let dropReadyAt = 0;
   let queuedX = null;
 
   const balls = new Set();
+  let drawOrder = null;
   const nudgedPairs = new WeakSet();
   let pendingMerges = [];
   let particles = [];
@@ -492,7 +501,11 @@
     startBtn.disabled = true;
     startBtn.textContent = '加载中…';
 
-    images = await loadImages();
+    const images = await loadImages();
+    sprites = images.map(makeBallSprite);
+    const requestResize = () => { resizePending = true; };
+    window.addEventListener('resize', requestResize);
+    if (window.ResizeObserver) new window.ResizeObserver(requestResize).observe(canvas);
 
     initPhysics();
     bindUI();
@@ -502,7 +515,6 @@
     currentLevel = randomDropLevel();
     nextLevel = randomDropLevel();
     updateNextUI();
-    previewX = clampPreview(W / 2);
 
     startBtn.disabled = false;
     startBtn.textContent = '开始游戏';
@@ -578,6 +590,7 @@
 
     Composite.add(world, body);
     balls.add(body);
+    drawOrder = null;
 
     return body;
   }
@@ -588,7 +601,18 @@
     for (const pair of event.pairs) {
       const a = pair.bodyA;
       const b = pair.bodyB;
-      if (!a.plugin || !a.plugin.isBall || !b.plugin || !b.plugin.isBall) continue;
+      // 只表现投出后第一次有分量的着地，避开沿墙滚动和球堆细小的挤压。
+      const upper = a.position.y < b.position.y ? a : b;
+      const lower = upper === a ? b : a;
+      if (upper.plugin.inFlight && Math.abs(pair.collision.normal.y) > 0.55) {
+        upper.plugin.inFlight = false;
+        const speed = upper.velocity.y - lower.velocity.y;
+        if (speed > 4 && !reduceMotion) {
+          upper.plugin.landedAt = performance.now();
+          upper.plugin.impact = Math.min(1, speed / 16);
+        }
+      }
+      if (!a.plugin.isBall || !b.plugin.isBall) continue;
       if (a.plugin.merging || b.plugin.merging) continue;
       const level = mergeBaseLevel(a.plugin.level, b.plugin.level);
       if (level === null) continue;
@@ -660,6 +684,7 @@
     // 唤醒被移除的支撑，确保 collisionEnd 能让上面的球重新下落。
     Sleeping.set(body, false);
     balls.delete(body);
+    drawOrder = null;
     Composite.remove(world, body);
   }
 
@@ -744,13 +769,14 @@
         y: (a.velocity.y + b.velocity.y) / 2,
       });
       Body.setAngularVelocity(body, (a.angularVelocity + b.angularVelocity) / 2);
+      if (!reduceMotion) body.plugin.mergedAt = performance.now();
 
       combo++;
       mergeCount++;
       if (!matchDrop(a, b, body)) indirectMerges++;
       dangerMs = 0;
       const points = cfg.score * comboMultiplier();
-      addScore(points);
+      score += points;
       burst(x, y, cfg.color, 10 + newLevel * 2);
       rings.push({
         x, y,
@@ -781,6 +807,7 @@
     for (let tier = Math.max(FIRST_CLEAR, previousCombo + 1); tier <= Math.min(LAST_CLEAR, combo); tier++) {
       clearLevel(tier - FIRST_CLEAR + 1);
     }
+    syncScoreUI(true);
     syncComboUI();
     if (winBody) winGame(winBody);
     else if (reachedNine) celebrateNine();
@@ -839,12 +866,11 @@
     currentLevel = randomDropLevel();
     nextLevel = randomDropLevel();
     updateNextUI();
-    previewX = clampPreview(W / 2);
+    targetX = W / 2;
     dropReadyAt = 0;
-    queuedX = null;
+    resetInput();
     dangerMs = 0;
     dangerActive = false;
-    aiming = false;
     winShown = false;
     shake = 0;
 
@@ -861,6 +887,7 @@
   function clearField() {
     for (const body of balls) Composite.remove(world, body);
     balls.clear();
+    drawOrder = null;
     Engine.clear(engine);
     pendingMerges = [];
   }
@@ -872,17 +899,24 @@
     confetti = [];
   }
 
-  function dropAt(worldX) {
+  function dropAt(worldX, buffer = true) {
     if (state !== 'playing') return;
     const now = performance.now();
-    if (now < dropReadyAt) return;
+    const aim = clampPreview(worldX);
+    if (now < dropReadyAt) {
+      // 只记住冷却末段最后一次主动投放。王纸箱须等就绪后亲自投出。
+      if (buffer && boxSkill !== 'selected' && dropReadyAt - now <= DROP_BUFFER_MS) {
+        queuedX = aim;
+      }
+      return;
+    }
 
     const level = aimedLevel();
     const cfg = LEVELS[level];
     // 根据竖直路径的第一处碰撞抬高入场点，保留 1 个单位的间隙。
-    const path = dropPath(worldX, level);
+    const path = dropPath(aim, level);
     // 尚未腾出入场空间时保留一次操作，等出现空位再消耗手中球或技能。
-    queuedX = path ? null : worldX;
+    queuedX = path ? null : aim;
     if (!path) return;
     const { x, y, hit } = path;
     const startY = Math.min(SPAWN_Y, y - 1);
@@ -896,11 +930,12 @@
     }
     const chances = level === BOX_LEVEL ? null : dropChances(directPair);
     const dropped = createBall(x, startY, level);
+    dropped.plugin.inFlight = true;
     pendingDrops.push({ body: dropped, stillMs: 0 });
     AudioFX.drop();
     rings.push({ x, y: Math.max(0, startY), r: cfg.r * 0.6, maxR: cfg.r * 1.5, life: 0.8, color: cfg.color });
 
-    dropReadyAt = now + 320;
+    dropReadyAt = now + DROP_COOLDOWN_MS;
     if (level === BOX_LEVEL) {
       boxSkill = 'used';
       syncBoxUI();
@@ -909,13 +944,12 @@
       nextLevel = randomDropLevel(chances);
     }
     updateNextUI();
-    previewX = clampPreview(previewX);
   }
 
   function gameOver() {
     if (state === 'over') return;
 
-    queuedX = null;
+    resetInput();
     state = 'over';
     syncBoxUI();
     AudioFX.gameOver();
@@ -943,7 +977,7 @@
 
   function winGame(finalBody) {
     winShown = true;
-    queuedX = null;
+    resetInput();
     state = 'paused';
     syncBoxUI();
 
@@ -999,17 +1033,11 @@
     });
   }
 
-  function addScore(points) {
-    if (points <= 0) return;
-    score += points;
+  function syncScoreUI(pop = false) {
     if (boxSkill === 'locked' && score >= BOX_SCORE) {
       boxSkill = 'ready';
       syncBoxUI();
     }
-    syncScoreUI(true);
-  }
-
-  function syncScoreUI(pop = false) {
     scoreEl.textContent = String(score);
 
     if (score > best) {
@@ -1018,11 +1046,7 @@
       store.set('dhz_best', String(best));
     }
 
-    if (pop) {
-      scoreEl.classList.remove('pop');
-      void scoreEl.offsetWidth;
-      scoreEl.classList.add('pop');
-    }
+    scoreEl.classList.toggle('pop', pop);
   }
 
   function syncBestUI() {
@@ -1047,7 +1071,6 @@
     if (state !== 'playing' || (boxSkill !== 'ready' && boxSkill !== 'selected')) return;
     queuedX = null;
     boxSkill = boxSkill === 'ready' ? 'selected' : 'ready';
-    previewX = clampPreview(previewX);
     syncBoxUI();
     updateNextUI();
     AudioFX.click();
@@ -1062,6 +1085,12 @@
 
   /* ---------------- 事件绑定 ---------------- */
   function bindUI() {
+    scoreEl.addEventListener('animationend', () => scoreEl.classList.remove('pop'));
+    window.addEventListener('blur', resetInput);
+    document.addEventListener('visibilitychange', () => {
+      resetInput();
+      lastTime = performance.now();
+    });
     startBtn.addEventListener('click', startRound);
     restartBtn.addEventListener('click', startRound);
     againBtn.addEventListener('click', startRound);
@@ -1080,6 +1109,12 @@
     });
   }
 
+  function resetInput() {
+    heldArrows.clear();
+    activePointer = null;
+    queuedX = null;
+  }
+
   function bindPointer() {
     const toWorldX = (clientX) => {
       const rect = canvas.getBoundingClientRect();
@@ -1087,10 +1122,11 @@
     };
 
     canvas.addEventListener('pointerdown', (event) => {
-      if (state !== 'playing') return;
+      if (state !== 'playing' || activePointer !== null || event.isPrimary === false || event.button > 0) return;
       AudioFX.unlock();
-      aiming = true;
-      previewX = clampPreview(toWorldX(event.clientX));
+      resetInput();
+      activePointer = event.pointerId;
+      targetX = toWorldX(event.clientX);
       if (canvas.setPointerCapture) {
         try { canvas.setPointerCapture(event.pointerId); } catch (e) { /* 忽略 */ }
       }
@@ -1099,41 +1135,64 @@
 
     canvas.addEventListener('pointermove', (event) => {
       if (state !== 'playing') return;
-      if (event.pointerType === 'mouse' || aiming) {
-        previewX = clampPreview(toWorldX(event.clientX));
-      }
+      const hover = activePointer === null && !heldArrows.size && event.pointerType === 'mouse';
+      if (!hover && event.pointerId !== activePointer) return;
+      targetX = toWorldX(event.clientX);
     });
 
-    const finish = (event) => {
-      if (!aiming) return;
-      aiming = false;
+    canvas.addEventListener('pointerup', (event) => {
+      if (event.pointerId !== activePointer) return;
+      activePointer = null;
       if (state !== 'playing') return;
-      previewX = clampPreview(toWorldX(event.clientX));
-      dropAt(previewX);
+      targetX = toWorldX(event.clientX);
+      dropAt(targetX);
       event.preventDefault();
+    });
+
+    const cancel = (event) => {
+      if (event.pointerId === activePointer) activePointer = null;
     };
-
-    canvas.addEventListener('pointerup', finish);
-    canvas.addEventListener('pointercancel', () => { aiming = false; });
-
+    canvas.addEventListener('pointercancel', cancel);
+    canvas.addEventListener('lostpointercapture', cancel);
     canvas.addEventListener('contextmenu', (event) => event.preventDefault());
   }
 
   function bindKeyboard() {
     window.addEventListener('keydown', (event) => {
-      if (state !== 'playing') return;
+      if (state !== 'playing' || event.ctrlKey || event.altKey || event.metaKey) return;
       if (event.key === 'w' || event.key === 'W') {
-        if (!event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey) toggleBox();
+        if (!event.repeat) toggleBox();
       } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        const dir = event.key === 'ArrowLeft' ? -22 : 22;
-        previewX = clampPreview(previewX + dir);
         event.preventDefault();
+        if (event.repeat || activePointer !== null) return;
+        queuedX = null;
+        heldArrows.add(event.key);
+        aimSpeed = 0.14;
+        // 轻点立即微调，长按由动画帧接管，不等待系统重复按键。
+        if (heldArrows.size === 1) {
+          shiftAim(event.key === 'ArrowLeft' ? -8 : 8);
+        }
       } else if (event.key === ' ' || event.key === 'Enter') {
-        if (event.target === boxButton) return;
-        dropAt(previewX);
+        if (event.target === boxButton || activePointer !== null) return;
         event.preventDefault();
+        dropAt(targetX, !event.repeat);
       }
     });
+    window.addEventListener('keyup', (event) => heldArrows.delete(event.key));
+  }
+
+  function shiftAim(dx) {
+    const x = clampPreview(targetX);
+    targetX = clampPreview(x + dx);
+  }
+
+  function moveAim(dt) {
+    if (heldArrows.size !== 1) return;
+    const direction = heldArrows.has('ArrowLeft') ? -1 : 1;
+    const nextSpeed = Math.min(0.58, aimSpeed + dt * 0.0024);
+    const distance = (aimSpeed + nextSpeed) * dt / 2;
+    aimSpeed = nextSpeed;
+    shiftAim(direction * distance);
   }
 
   /* ---------------- 特效 ---------------- */
@@ -1200,7 +1259,9 @@
   }
 
   function updateEffects(dt) {
-    const k = Math.min(dt, 50) / 16.666;
+    const k = Math.min(dt, 50) / STEP;
+    const drag = Math.pow(0.994, k);
+    const ringGrowth = 1 - Math.pow(0.84, k);
 
     for (let i = particles.length - 1; i >= 0; i--) {
       const p = particles[i];
@@ -1208,13 +1269,13 @@
       p.x += p.vx * k;
       p.y += p.vy * k;
       p.vy += 0.24 * k;
-      p.vx *= Math.pow(0.994, k);
+      p.vx *= drag;
       if (p.life <= 0) particles.splice(i, 1);
     }
 
     for (let i = rings.length - 1; i >= 0; i--) {
       const r = rings[i];
-      r.r += (r.maxR - r.r) * 0.16 * k;
+      r.r += (r.maxR - r.r) * ringGrowth;
       r.life -= 0.028 * k;
       if (r.life <= 0) rings.splice(i, 1);
     }
@@ -1257,7 +1318,12 @@
     if (!Number.isFinite(dt) || dt < 0) dt = STEP;
     dt = Math.min(dt, 100);
 
+    // 弹层下的特效播完后保留最后一帧，窗口尺寸改变时再绘制。
+    if (state !== 'playing' && !resizePending && !shake && !particles.length
+        && !rings.length && !floaters.length && !confetti.length) return;
+
     if (state === 'playing' && engine) {
+      moveAim(dt);
       accumulator += dt;
       let steps = 0;
       while (accumulator >= STEP && steps < 5) {
@@ -1272,54 +1338,53 @@
       accumulator = 0;
     }
 
-    if (queuedX !== null && !aiming && state === 'playing') dropAt(queuedX);
+    if (queuedX !== null && t >= dropReadyAt) dropAt(queuedX);
     updateEffects(dt);
     render(t);
   }
 
   /* ---------------- 渲染 ---------------- */
   function fitCanvas() {
+    resizePending = false;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-    }
+    if (background.width === w && background.height === h) return;
+    canvas.width = background.width = w;
+    canvas.height = background.height = h;
+    ctx.setTransform(w / W, 0, 0, h / H, 0, 0);
+    ctx.imageSmoothingQuality = 'medium';
+    const table = background.getContext('2d', { alpha: false });
+    table.setTransform(w / W, 0, 0, h / H, 0, 0);
+    drawBackground(table);
   }
 
   function render(t) {
-    fitCanvas();
-    ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
-    ctx.clearRect(0, 0, W, H);
+    if (resizePending) fitCanvas();
+    ctx.drawImage(background, 0, 0, W, H);
 
-    drawBackground();
-
-    ctx.save();
-    if (shake > 0.3) {
-      ctx.translate(
-        (Math.random() * 2 - 1) * shake * 0.45,
-        (Math.random() * 2 - 1) * shake * 0.45
-      );
-    }
-
-    const aim = !aiming && queuedX !== null ? queuedX : previewX;
-    // 冷却期间只画刚投出的球，避免下一颗预览把它当成贴顶障碍。
+    const aim = queuedX ?? clampPreview(targetX);
+    // 冷却期间不计算下一颗的落点，避免预览跟着刚投出的球跳动。
     const showAim = state === 'playing' && t >= dropReadyAt;
     const path = showAim ? dropPath(aim, aimedLevel()) : null;
     const x = path?.x ?? aim;
     if (!dangerActive) drawDangerLine(t, x);
-    drawBalls(t);
-    if (dangerActive) drawDangerLine(t, x);
-    drawEffects();
-    if (showAim) drawAimGuide(t, x, path);
 
+    // 震动随时间连续衰减，瞄准和警戒线始终留在原位。
+    ctx.save();
+    if (shake && !reduceMotion) {
+      ctx.translate(Math.sin(t * 0.045) * shake * 0.3, Math.cos(t * 0.06) * shake * 0.4);
+    }
+    drawBalls(t);
+    drawEffects();
     ctx.restore();
+
+    if (dangerActive) drawDangerLine(t, x);
+    if (showAim) drawAimGuide(t, x, path);
+    else if (state === 'playing') drawCooldown(t, x);
   }
 
-  function drawBackground() {
+  function drawBackground(ctx) {
     const bg = ctx.createLinearGradient(0, 0, 0, H);
     bg.addColorStop(0, '#27664f');
     bg.addColorStop(0.45, '#1a4d3a');
@@ -1400,56 +1465,109 @@
     ctx.restore();
   }
 
+  function drawCooldown(t, x) {
+    const progress = clamp(1 - (dropReadyAt - t) / DROP_COOLDOWN_MS, 0, 1);
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = 'rgba(0,0,0,.25)';
+    ctx.beginPath();
+    ctx.moveTo(x - 28, 12);
+    ctx.lineTo(x + 28, 12);
+    ctx.stroke();
+    ctx.strokeStyle = queuedX === null ? '#ffe2a3' : '#87ffdc';
+    ctx.beginPath();
+    ctx.moveTo(x - 28 * progress, 12);
+    ctx.lineTo(x + 28 * progress, 12);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function drawAimGuide(t, x, path) {
     const level = aimedLevel();
     const cfg = LEVELS[level];
     const y = path?.y ?? 0;
     // 上一颗还在下落时固定预览高度，只有球堆挡住入口时才抬高预览。
-    const previewY = path?.hit?.velocity.y > 1 ? SPAWN_Y : clamp(y - 1, cfg.r + 3, SPAWN_Y);
+    const hit = path?.hit;
+    const previewY = hit?.velocity.y > 1 ? SPAWN_Y : clamp(y - 1, cfg.r + 3, SPAWN_Y);
     const guideStart = previewY + cfg.r + 8;
-    const guideEnd = Math.min(H - 14, y + cfg.r);
+    const aiming = activePointer !== null || heldArrows.size > 0;
+    const showContact = aiming && y - cfg.r > guideStart + 8 && (!hit || hit.speed < 1);
+    const guideEnd = showContact ? y - cfg.r - 6 : Math.min(H - 14, y + cfg.r);
     if (guideStart < guideEnd) {
       ctx.save();
       ctx.setLineDash([6, 11]);
-      ctx.strokeStyle = 'rgba(255,255,255,.16)';
+      ctx.strokeStyle = aiming ? 'rgba(255,245,206,.60)' : 'rgba(255,255,255,.26)';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(x, guideStart);
       ctx.lineTo(x, guideEnd);
       ctx.stroke();
+      if (showContact) {
+        ctx.setLineDash([]);
+        ctx.fillStyle = cfg.color;
+        ctx.beginPath();
+        ctx.arc(x, y, cfg.r, 0, TAU);
+        ctx.globalAlpha = 0.12;
+        ctx.fill();
+        ctx.globalAlpha = 0.85;
+        ctx.stroke();
+      }
       ctx.restore();
     }
-    drawBallImage(x, previewY, cfg.r, level, t);
+    const reveal = reduceMotion || !dropReadyAt ? 1 : Math.min(1, (t - dropReadyAt) / 90);
+    const radius = cfg.r * (1 - 0.1 * (1 - reveal) ** 2);
+    drawBallImage(x, previewY, radius, level, t);
   }
 
   function drawBalls(t) {
-    const sorted = Array.from(balls).sort((a, b) => a.plugin.level - b.plugin.level);
+    if (!drawOrder) drawOrder = Array.from(balls).sort((a, b) => a.plugin.level - b.plugin.level);
     const alpha = state === 'playing' ? accumulator / STEP : 1;
-    for (const body of sorted) {
+    for (const body of drawOrder) {
       const previous = body.plugin.previous;
       const x = previous.x + (body.position.x - previous.x) * alpha;
       const y = previous.y + (body.position.y - previous.y) * alpha;
       const angle = previous.angle + (body.angle - previous.angle) * alpha;
-      drawBallImage(x, y, body.circleRadius, body.plugin.level, t, angle);
+      // 只变形贴图，不改刚体。合成时轻弹，落地时保持底部贴住接触面。
+      const { level, mergedAt, landedAt, impact } = body.plugin;
+      let radius = body.circleRadius;
+      let squash = 0;
+      if (mergedAt !== undefined && t - mergedAt < 210) {
+        const p = Math.max(0, (t - mergedAt) / 210);
+        radius *= 1 - 0.14 * Math.cos(p * TAU) * (1 - p) ** 2;
+      } else if (landedAt !== undefined && t - landedAt < 170) {
+        const p = Math.max(0, (t - landedAt) / 170);
+        squash = 0.10 * impact * Math.sin(p * TAU) * (1 - p) ** 2;
+      }
+      drawBallImage(x, y + radius * squash, radius, level, t, angle, squash);
     }
   }
 
-  function drawBallImage(x, y, r, level, t, angle = 0) {
-    const cfg = LEVELS[level];
-    const img = images[level];
-
+  function drawBallImage(x, y, r, level, t, angle = 0, squash = 0) {
     ctx.save();
     ctx.translate(x, y);
+    if (squash) ctx.scale(1 + squash * 0.7, 1 - squash);
     if (angle) ctx.rotate(angle);
 
-    // 9、10 级的金色/红色光晕
-    if (level === BOX_LEVEL) {
-      ctx.shadowColor = cfg.color;
-      ctx.shadowBlur = 15 + Math.sin(t / 180) * 4;
-    } else if (level >= 9) {
-      ctx.shadowColor = level === MAX_LEVEL ? 'rgba(255,70,60,.8)' : 'rgba(255,196,70,.8)';
-      ctx.shadowBlur = 22 + Math.sin(t / 260 + level) * 8;
+    if (level === BOX_LEVEL || level >= 9) {
+      ctx.shadowColor = LEVELS[level].color;
+      ctx.shadowBlur = level === BOX_LEVEL
+        ? 15 + Math.sin(t / 180) * 4
+        : 22 + Math.sin(t / 260 + level) * 8;
     }
+    ctx.drawImage(sprites[level], -r, -r, r * 2, r * 2);
+    ctx.restore();
+  }
+
+  // 头像只裁圆一次，按两倍逻辑尺寸缓存，滚动时直接旋转整张贴图。
+  function makeBallSprite(img, level) {
+    const cfg = LEVELS[level];
+    const r = cfg.r;
+    const sprite = document.createElement('canvas');
+    sprite.width = sprite.height = 4 * r;
+    const ctx = sprite.getContext('2d');
+    ctx.setTransform(2, 0, 0, 2, 2 * r, 2 * r);
+    ctx.imageSmoothingQuality = 'high';
 
     // 等级色外圈
     ctx.beginPath();
@@ -1457,10 +1575,8 @@
     ctx.fillStyle = cfg.color;
     ctx.fill();
 
-    ctx.shadowColor = 'transparent';
-    ctx.shadowBlur = 0;
-
     // 图片裁剪为圆形
+    ctx.save();
     ctx.beginPath();
     ctx.arc(0, 0, r - 3, 0, TAU);
     ctx.clip();
@@ -1485,14 +1601,12 @@
     ctx.restore();
 
     // 外描边
-    ctx.save();
-    ctx.translate(x, y);
     ctx.beginPath();
     ctx.arc(0, 0, r - 0.75, 0, TAU);
     ctx.strokeStyle = 'rgba(255,255,255,.35)';
     ctx.lineWidth = 1.5;
     ctx.stroke();
-    ctx.restore();
+    return sprite;
   }
 
   function drawEffects() {
@@ -1556,7 +1670,7 @@
       radii: LEVELS.map(level => level.r),
       spawnY: SPAWN_Y,
       dropChances: () => {
-        const hit = dropPath(previewX, currentLevel)?.hit;
+        const hit = dropPath(targetX, currentLevel)?.hit;
         return dropChances(hit && mergeBaseLevel(currentLevel, hit.plugin.level) !== null).slice();
       },
       spawn(level, x = W / 2, y = 420) {
